@@ -129,10 +129,13 @@ struct Slot {
     handle: CfPtr,
 }
 
+type EventWaker = Arc<dyn Fn() + Send + Sync>;
+
 struct Inner {
     processor: Mutex<HotKeyProcessor>,
     edit_processor: Mutex<Option<HotKeyProcessor>>,
     tx: Mutex<Sender<TapMessage>>,
+    waker: Mutex<Option<EventWaker>>,
     dictate: Mutex<Option<Slot>>,
     edit: Mutex<Option<Slot>>,
 }
@@ -157,6 +160,7 @@ impl MacOsCarbonHotkey {
             processor: Mutex::new(processor),
             edit_processor: Mutex::new(None),
             tx: Mutex::new(tx),
+            waker: Mutex::new(None),
             dictate: Mutex::new(None),
             edit: Mutex::new(None),
         });
@@ -220,6 +224,13 @@ impl MacOsCarbonHotkey {
         }
         if let Err(e) = register(&self.inner.edit, hotkey, ID_EDIT) {
             eprintln!("[lailaisay-input] Carbon edit hotkey not registered: {e}");
+        }
+    }
+
+    /// Wake the UI event loop when a Carbon hotkey action fires.
+    pub fn set_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut slot) = self.inner.waker.lock() {
+            *slot = Some(waker);
         }
     }
 
@@ -379,19 +390,34 @@ extern "C" fn hotkey_handler(
         Err(_) => return 0,
     };
 
-    let (Ok(mut processor), Ok(mut edit)) =
-        (inner.processor.lock(), inner.edit_processor.lock())
-    else {
-        return 0;
-    };
-    for key_event in synthesize_events(&hotkey, pressed) {
-        processor.stamp_wall_clock();
-        if let Some(p) = edit.as_mut() {
-            p.stamp_wall_clock();
+    let waker = inner.waker.lock().ok().and_then(|g| g.clone());
+    let mut should_wake = false;
+    {
+        let (Ok(mut processor), Ok(mut edit)) =
+            (inner.processor.lock(), inner.edit_processor.lock())
+        else {
+            return 0;
+        };
+        for key_event in synthesize_events(&hotkey, pressed) {
+            processor.stamp_wall_clock();
+            if let Some(p) = edit.as_mut() {
+                p.stamp_wall_clock();
+            }
+            let msg = process_tap_event(&mut processor, &mut edit, key_event);
+            let has_action = msg.output.is_some() || msg.edit_output.is_some();
+            if waker.is_none() || has_action {
+                if let Ok(tx) = inner.tx.lock() {
+                    let _ = tx.send(msg);
+                }
+            }
+            if has_action {
+                should_wake = true;
+            }
         }
-        let msg = process_tap_event(&mut processor, &mut edit, key_event);
-        if let Ok(tx) = inner.tx.lock() {
-            let _ = tx.send(msg);
+    }
+    if should_wake {
+        if let Some(wake) = waker {
+            wake();
         }
     }
     0

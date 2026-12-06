@@ -89,10 +89,13 @@ pub fn accessibility_trusted(_prompt: bool) -> bool {
     }
 }
 
+type EventWaker = Arc<dyn Fn() + Send + Sync>;
+
 struct TapInner {
     processor: Mutex<HotKeyProcessor>,
     edit_processor: Mutex<Option<HotKeyProcessor>>,
     tx: Mutex<Sender<TapMessage>>,
+    waker: Mutex<Option<EventWaker>>,
     /// `CGEventTap` port as [`CfPtr`] so `Arc<TapInner>` is `Send`+`Sync`.
     tap: Mutex<CfPtr>,
 }
@@ -121,6 +124,7 @@ impl MacOsEventTap {
             processor: Mutex::new(processor),
             edit_processor: Mutex::new(None),
             tx: Mutex::new(tx),
+            waker: Mutex::new(None),
             tap: Mutex::new(CfPtr::NULL),
         });
         let run_loop = Arc::new(Mutex::new(None));
@@ -159,6 +163,14 @@ impl MacOsEventTap {
     pub fn set_edit_hotkey(&self, hotkey: HotKey) {
         if let Ok(mut slot) = self.inner.edit_processor.lock() {
             *slot = Some(HotKeyProcessor::new(hotkey, false));
+        }
+    }
+
+    /// Wake the UI event loop when a hotkey action (`output` / `edit_output`) fires.
+    /// When installed, non-action keystrokes are not queued into the channel.
+    pub fn set_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut slot) = self.inner.waker.lock() {
+            *slot = Some(waker);
         }
     }
 
@@ -244,8 +256,22 @@ extern "C" fn tap_callback(
         (msg.swallowed, msg)
     };
 
-    if let Ok(tx) = inner.tx.lock() {
-        let _ = tx.send(msg);
+    let has_action = msg.output.is_some() || msg.edit_output.is_some();
+    let waker = inner.waker.lock().ok().and_then(|g| g.clone());
+    match waker {
+        Some(wake) => {
+            if has_action {
+                if let Ok(tx) = inner.tx.lock() {
+                    let _ = tx.send(msg);
+                }
+                wake();
+            }
+        }
+        None => {
+            if let Ok(tx) = inner.tx.lock() {
+                let _ = tx.send(msg);
+            }
+        }
     }
 
     if swallowed {

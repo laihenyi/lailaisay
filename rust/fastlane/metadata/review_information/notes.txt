@@ -1,7 +1,8 @@
 lailaisay is a press-and-hold voice dictation utility for macOS. No account or sign-in is required. It is a menu bar app (LSUIElement) with a Dock icon; the settings window opens from the menu bar icon → 開啟設定 (Settings) or 修正上一句並學習… (Quick-Fix last utterance), or from the setup wizard on first launch.
 
-CHANGES IN VERSION 1.3 (BUILD 8)
+CHANGES IN VERSION 1.3 (BUILD 9)
 - Improved on-device speech capture and accuracy: zero-loss pre-capture on key-down, 150 ms tail hangover, 32-tap sinc resampling, pure-Rust adaptive VAD (preventing phantom output during silent hesitation), confidence-gated Taiwan-Mandarin phonetic matching, dynamic Top-K vocabulary biasing, and confidence-gated Beam Search rescoring for Whisper.
+- Optimized idle menu bar power efficiency: replaced unconditional 20 ms background redraw polling with event-driven wakeups and cached status-item icon/label updates so idle CPU usage stays near 0%.
 - Added optional Breeze-ASR-25 GGUF (Apache-2.0, MediaTek Research, Taiwan Mandarin / code-switching) in the model catalog via the existing bundled transcribe.cpp runtime; Qwen3-ASR 1.7B Q4 remains the fast default recommendation. No models are bundled; users explicitly download models from huggingface.co.
 - Added an on-device "修正上一句並學習" (Quick-Fix & Learn) card in the Dictionary pane and menu bar, rule origin badges (提示詞 / 取代 / 已學習), one-click rule blocking, and an optional collapsible local Voice Dojo practice section.
 - No new permissions, no new network endpoints, and no third-party AI services: AI polish remains completely absent from this Mac App Store build (removed in build 5), and all learning / optional local corpus storage stays 100% inside the app sandbox container.

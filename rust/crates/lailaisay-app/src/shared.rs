@@ -72,6 +72,8 @@ pub struct SharedState {
     pub pending_ai_hunks: Vec<PendingAiHunk>,
     /// Monotonic counter incremented when a non-empty dictation finishes pasting.
     pub post_paste_ready_seq: u64,
+    /// Optional UI event-loop waker invoked when worker updates shared state.
+    ui_waker: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl SharedState {
@@ -97,7 +99,12 @@ impl SharedState {
             last_app_bundle: None,
             pending_ai_hunks: Vec::new(),
             post_paste_ready_seq: 0,
+            ui_waker: None,
         }
+    }
+
+    pub fn set_ui_waker(&mut self, waker: Arc<dyn Fn() + Send + Sync>) {
+        self.ui_waker = Some(waker);
     }
 
     /// True while the resident STT is the dummy placeholder (no model file,
@@ -262,11 +269,24 @@ fn dummy_backend() -> Arc<dyn Transcriber> {
     )
 }
 
-pub fn set_shared_status(shared: &Arc<Mutex<SharedState>>, s: &str) {
-    if let Ok(mut g) = shared.lock() {
-        g.set_status(s);
+pub fn notify_ui(shared: &Arc<Mutex<SharedState>>) {
+    let waker = shared.lock().ok().and_then(|g| g.ui_waker.clone());
+    if let Some(wake) = waker {
+        wake();
     }
+}
+
+pub fn set_shared_status(shared: &Arc<Mutex<SharedState>>, s: &str) {
+    let waker = if let Ok(mut g) = shared.lock() {
+        g.set_status(s);
+        g.ui_waker.clone()
+    } else {
+        None
+    };
     eprintln!("[lailaisay-app] {s}");
+    if let Some(wake) = waker {
+        wake();
+    }
 }
 
 pub fn spawn_worker(shared: Arc<Mutex<SharedState>>, rx: mpsc::Receiver<Work>) {
@@ -289,6 +309,7 @@ pub fn spawn_worker(shared: Arc<Mutex<SharedState>>, rx: mpsc::Receiver<Work>) {
                             g.force_reload_stt();
                             g.clear_no_model_status();
                         }
+                        notify_ui(&shared);
                     }
                     Work::SpeakToEdit { pcm, selected } => {
                         let (stt, ctx) = {
@@ -527,6 +548,7 @@ pub fn spawn_worker(shared: Arc<Mutex<SharedState>>, rx: mpsc::Receiver<Work>) {
                     }
                 }
                 eprintln!("[lailaisay-app] worker completed: {kind}");
+                notify_ui(&shared);
             }
             eprintln!("[lailaisay-app] worker stopped: command channel closed");
         });

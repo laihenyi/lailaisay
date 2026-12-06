@@ -55,6 +55,84 @@ use tray_icon::menu::{MenuEvent, MenuId, MenuItem};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use tray_icon::TrayIcon;
 
+type UiWaker = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+type MenuForwardSlot = Mutex<Option<(mpsc::Sender<MenuEvent>, UiWaker)>>;
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+static MENU_FORWARDER: std::sync::OnceLock<MenuForwardSlot> = std::sync::OnceLock::new();
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn install_menu_forwarder(tx: mpsc::Sender<MenuEvent>, waker: UiWaker) {
+    let slot = MENU_FORWARDER.get_or_init(|| {
+        MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
+            let wake = MENU_FORWARDER.get().and_then(|m| {
+                let guard = m.lock().ok()?;
+                let (ref sender, ref w) = *guard.as_ref()?;
+                let _ = sender.send(ev);
+                Some(w.clone())
+            });
+            if let Some(w) = wake {
+                w();
+            }
+        }));
+        Mutex::new(None)
+    });
+    if let Ok(mut g) = slot.lock() {
+        *g = Some((tx, waker));
+    }
+}
+
+/// Tracks the last glyph and text applied to the OS tray / menu bar so
+/// unchanged frames never rebuild the RGBA icon or force AppKit relayout.
+#[allow(dead_code)] // exercised in unit tests on Linux, live on macOS / Windows
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct TraySyncCache {
+    last_glyph: Option<crate::settings_ui::TrayGlyph>,
+    last_label: String,
+}
+
+#[allow(dead_code)]
+impl TraySyncCache {
+    pub(crate) fn diff(
+        &mut self,
+        glyph: crate::settings_ui::TrayGlyph,
+        label: &str,
+    ) -> (bool, bool) {
+        let glyph_changed = self.last_glyph != Some(glyph);
+        if glyph_changed {
+            self.last_glyph = Some(glyph);
+        }
+        let label_changed = self.last_label != label;
+        if label_changed {
+            self.last_label.clear();
+            self.last_label.push_str(label);
+        }
+        (glyph_changed, label_changed)
+    }
+}
+
+/// Schedule the next timed repaint only when an animation or periodic probe is
+/// actively needed. Returning `None` puts winit into `ControlFlow::Wait` (~0% CPU)
+/// until an OS event or `ui_waker` (`request_repaint`) wakes the loop.
+pub(crate) fn next_repaint_delay(
+    hud_recording: bool,
+    post_paste_observing: bool,
+    onboarding_visible: bool,
+    tap_retry_pending: bool,
+) -> Option<Duration> {
+    if hud_recording {
+        Some(Duration::from_millis(33))
+    } else if post_paste_observing || onboarding_visible {
+        Some(Duration::from_millis(500))
+    } else if tap_retry_pending {
+        Some(Duration::from_secs(2))
+    } else {
+        None
+    }
+}
+
 #[allow(dead_code)] // constructed from the macOS / Windows tap path
 enum Fire {
     DelayedStart,
@@ -147,11 +225,19 @@ pub fn run_with(mut opts: RuntimeOpts) -> Result<()> {
         native,
         Box::new(move |cc| {
             install_lailaisay_visuals(&cc.egui_ctx);
-            Ok(Box::new(LailaisayHost::new(
+            let ctx = cc.egui_ctx.clone();
+            let waker: UiWaker = Arc::new(move || ctx.request_repaint());
+            if let Ok(mut g) = shared_for_app.lock() {
+                g.set_ui_waker(waker.clone());
+            }
+            // Ensure the first frame runs `did_init` even when launched hidden.
+            cc.egui_ctx.request_repaint();
+            Ok(Box::new(LailaisayHost::new_with_waker(
                 opts,
                 shared_for_app,
                 work_tx,
                 form,
+                Some(waker),
             )))
         }),
     )
@@ -214,6 +300,13 @@ struct LailaisayHost {
     edit_help_id: Option<MenuId>,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     quit_id: Option<MenuId>,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    menu_tx: mpsc::Sender<MenuEvent>,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    menu_rx: mpsc::Receiver<MenuEvent>,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    tray_cache: TraySyncCache,
+    ui_waker: Option<UiWaker>,
     #[cfg(all(target_os = "macos", not(feature = "appstore")))]
     post_paste_observer: Option<PostPasteObserver>,
     #[cfg(all(target_os = "macos", not(feature = "appstore")))]
@@ -232,11 +325,22 @@ struct LailaisayHost {
 }
 
 impl LailaisayHost {
+    #[allow(dead_code)] // kept for tests that do not construct an egui Context
     fn new(
         opts: RuntimeOpts,
         shared: Arc<Mutex<SharedState>>,
         work_tx: mpsc::Sender<Work>,
         form: SettingsForm,
+    ) -> Self {
+        Self::new_with_waker(opts, shared, work_tx, form, None)
+    }
+
+    fn new_with_waker(
+        opts: RuntimeOpts,
+        shared: Arc<Mutex<SharedState>>,
+        work_tx: mpsc::Sender<Work>,
+        form: SettingsForm,
+        ui_waker: Option<UiWaker>,
     ) -> Self {
         let (hotkey, edit_hotkey, double_tap) = {
             let g = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -248,6 +352,8 @@ impl LailaisayHost {
         };
         let (fire_tx, fire_rx) = mpsc::channel();
         let (download_tx, download_rx) = mpsc::channel();
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let (menu_tx, menu_rx) = mpsc::channel();
         let mut form = form;
         if let Ok(g) = shared.lock() {
             form.load_dictionary(&g.dictionary);
@@ -289,6 +395,13 @@ impl LailaisayHost {
             edit_help_id: None,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             quit_id: None,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            menu_tx,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            menu_rx,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            tray_cache: TraySyncCache::default(),
+            ui_waker,
             #[cfg(all(target_os = "macos", not(feature = "appstore")))]
             post_paste_observer: None,
             #[cfg(all(target_os = "macos", not(feature = "appstore")))]
@@ -332,6 +445,10 @@ impl LailaisayHost {
         }
         self.refresh_onboarding();
         self.settings_visible = true;
+        #[cfg(target_os = "macos")]
+        {
+            self.was_app_active = None;
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -762,11 +879,18 @@ impl LailaisayHost {
         self.form.download_message = format!("正在下載 {label}…");
         self.form.download_progress = None;
         let tx = self.download_tx.clone();
+        let waker = self.ui_waker.clone();
         thread::spawn(move || {
             let result = download_catalog_model_with(&id, |progress| {
                 let _ = tx.send(DownloadMsg::Progress(progress));
+                if let Some(ref w) = waker {
+                    w();
+                }
             });
             let _ = tx.send(DownloadMsg::Done(result));
+            if let Some(ref w) = waker {
+                w();
+            }
         });
     }
 
@@ -895,6 +1019,14 @@ impl LailaisayHost {
     /// Per-frame: retry the hotkey tap once permissions arrive, detect a
     /// passed trial, keep the tray reminder current.
     fn poll_onboarding(&mut self) {
+        if !self.onboarding_active
+            && !self.reminder
+            && self.hotkey_live()
+            && !self.settings_visible
+            && !self.trial_pending()
+        {
+            return;
+        }
         // Before any early return: a wizard closed with the window's X still
         // owes setup, so the tray has to keep saying 需要設定.
         let probe = self.onboarding_probe();
@@ -1059,10 +1191,14 @@ impl LailaisayHost {
                 self.cancel_start.store(false, Ordering::SeqCst);
                 let cancel = self.cancel_start.clone();
                 let fire = self.fire_tx.clone();
+                let waker = self.ui_waker.clone();
                 thread::spawn(move || {
                     thread::sleep(Duration::from_secs_f64(RECORD_START_DELAY_SECS));
                     if !cancel.load(Ordering::SeqCst) {
                         let _ = fire.send(Fire::DelayedStart);
+                        if let Some(ref w) = waker {
+                            w();
+                        }
                     }
                 });
             }
@@ -1260,9 +1396,13 @@ impl LailaisayHost {
         let seq = self.tail_seq;
         self.tail_pending = Some(edit_sel);
         let fire = self.fire_tx.clone();
+        let waker = self.ui_waker.clone();
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(TAIL_HANGOVER_MS));
             let _ = fire.send(Fire::TailStop(seq));
+            if let Some(ref w) = waker {
+                w();
+            }
         });
     }
 
@@ -1281,6 +1421,9 @@ impl LailaisayHost {
             Ok(t) => {
                 t.set_hotkey(hotkey, double_tap);
                 t.set_edit_hotkey(edit_hotkey);
+                if let Some(w) = self.ui_waker.clone() {
+                    t.set_waker(w);
+                }
                 self.tap = Some(t);
                 set_shared_status(&self.shared, "idle");
                 eprintln!("[lailaisay-app] CGEvent tap running. Default/settings hotkey active.");
@@ -1332,6 +1475,9 @@ impl LailaisayHost {
             )) {
                 Ok(mut t) => {
                     t.set_hotkey(hotkey.clone(), double_tap);
+                    if let Some(w) = self.ui_waker.clone() {
+                        t.set_waker(w);
+                    }
                     // Speak-to-Edit needs Accessibility; not in the sandbox.
                     let _ = edit_hotkey;
                     match t.last_error() {
@@ -1369,6 +1515,9 @@ impl LailaisayHost {
                 self.quick_fix_id = Some(qfid);
                 self.edit_help_id = Some(eid);
                 self.quit_id = Some(qid);
+                if let Some(w) = self.ui_waker.clone() {
+                    install_menu_forwarder(self.menu_tx.clone(), w);
+                }
             }
             Err(e) => {
                 eprintln!("============================================================");
@@ -1404,6 +1553,9 @@ impl LailaisayHost {
                 Ok(t) => {
                     t.set_hotkey(hotkey, double_tap);
                     t.set_edit_hotkey(edit_hotkey);
+                    if let Some(w) = self.ui_waker.clone() {
+                        t.set_waker(w);
+                    }
                     self.tap = Some(t);
                     set_shared_status(&self.shared, "idle");
                     eprintln!(
@@ -1426,8 +1578,15 @@ impl LailaisayHost {
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn poll_tray_menu(&mut self, ctx: &egui::Context) {
+        let mut events = Vec::new();
+        while let Ok(ev) = self.menu_rx.try_recv() {
+            events.push(ev);
+        }
         let rx = MenuEvent::receiver();
         while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        for ev in events {
             if self.settings_id.as_ref() == Some(&ev.id) {
                 self.open_settings(ctx);
             } else if self.quick_fix_id.as_ref() == Some(&ev.id) {
@@ -1638,12 +1797,24 @@ impl LailaisayHost {
         } else {
             String::new()
         };
-        if let Some(t) = self.tray.as_mut() {
-            let _ = t.set_tooltip(Some(format!("lailaisay — {status}{suffix}")));
-            let _ = t.set_icon(Some(status_icon(tray_glyph_from_status(&status))));
+        let glyph = tray_glyph_from_status(&status);
+        let label = format!("lailaisay — {status}{suffix}");
+        let (glyph_changed, label_changed) = self.tray_cache.diff(glyph, &label);
+        if !glyph_changed && !label_changed {
+            return;
         }
-        if let Some(item) = self.status_item.as_ref() {
-            let _ = item.set_text(format!("lailaisay — {status}{suffix}"));
+        if let Some(t) = self.tray.as_mut() {
+            if label_changed {
+                let _ = t.set_tooltip(Some(label.clone()));
+            }
+            if glyph_changed {
+                let _ = t.set_icon(Some(status_icon(glyph)));
+            }
+        }
+        if label_changed {
+            if let Some(item) = self.status_item.as_ref() {
+                let _ = item.set_text(label);
+            }
         }
     }
 
@@ -1685,17 +1856,21 @@ pub(crate) fn should_force_hide_viewport(settings_visible: bool, should_quit: bo
 }
 
 fn os_window_looks_visible(ctx: &egui::Context) -> bool {
-    ctx.input(|i| {
-        let v = i.viewport();
-        if v.minimized.unwrap_or(false) {
-            return false;
-        }
-        let has_size = v
-            .inner_rect
-            .map(|r| r.width() > 1.0 && r.height() > 1.0)
-            .unwrap_or(false);
-        has_size || v.focused.unwrap_or(false)
-    })
+    #[cfg(target_os = "macos")]
+    {
+        let _ = ctx;
+        crate::macos_runtime::is_settings_window_visible()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        ctx.input(|i| {
+            let v = i.viewport();
+            if v.minimized.unwrap_or(false) {
+                return false;
+            }
+            v.focused.unwrap_or(false)
+        })
+    }
 }
 
 impl eframe::App for LailaisayHost {
@@ -1704,9 +1879,6 @@ impl eframe::App for LailaisayHost {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        install_lailaisay_visuals(ctx);
-        ctx.request_repaint_after(Duration::from_millis(20));
-
         if !self.did_init {
             self.did_init = true;
             #[cfg(target_os = "macos")]
@@ -1758,24 +1930,53 @@ impl eframe::App for LailaisayHost {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
-        if should_force_hide_viewport(self.settings_visible, self.should_quit) {
+        let os_visible = os_window_looks_visible(ctx);
+        if should_force_hide_viewport(self.settings_visible, self.should_quit)
+            && (os_visible || os_minimized)
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         }
 
         // After hide-to-tray so a miniaturized window is not orderBack'd.
         #[cfg(target_os = "macos")]
-        crate::macos_runtime::yield_inactive_settings_window(
-            &mut self.was_app_active,
-            self.settings_visible,
-        );
+        if self.settings_visible || self.was_app_active != Some(false) {
+            crate::macos_runtime::yield_inactive_settings_window(
+                &mut self.was_app_active,
+                self.settings_visible,
+            );
+        }
 
         // After hide-to-tray so HUD show cannot activate a miniaturized Settings.
         self.sync_status_hud(ctx);
 
         // Never leave a visible viewport unpainted (macOS used to show a black frame).
-        if should_paint_settings(self.settings_visible, os_window_looks_visible(ctx)) {
+        if should_paint_settings(self.settings_visible, os_visible) {
             self.paint_settings(ctx);
+        }
+
+        let status = self
+            .shared
+            .lock()
+            .map(|g| g.status.clone())
+            .unwrap_or_default();
+        let hud_recording = crate::status_hud::hud_is_recording(&status);
+        #[cfg(all(target_os = "macos", not(feature = "appstore")))]
+        let post_paste_observing = self.post_paste_observer.is_some();
+        #[cfg(not(all(target_os = "macos", not(feature = "appstore"))))]
+        let post_paste_observing = false;
+        #[cfg(all(target_os = "macos", not(feature = "appstore")))]
+        let tap_retry_pending = self.opts.enable_tap && self.tap.is_none();
+        #[cfg(not(all(target_os = "macos", not(feature = "appstore"))))]
+        let tap_retry_pending = false;
+
+        if let Some(delay) = next_repaint_delay(
+            hud_recording,
+            post_paste_observing,
+            self.onboarding_active && self.settings_visible,
+            tap_retry_pending,
+        ) {
+            ctx.request_repaint_after(delay);
         }
     }
 }
@@ -2035,5 +2236,52 @@ mod tests {
         assert!(crate::status_hud::hud_visible("enhancing"));
         assert!(!crate::status_hud::hud_visible("idle"));
         assert!(!crate::status_hud::hud_visible("pasted"));
+    }
+
+    #[test]
+    fn tray_sync_cache_skips_unchanged_icon_and_label() {
+        use crate::settings_ui::TrayGlyph;
+
+        let mut cache = TraySyncCache::default();
+        assert_eq!(cache.diff(TrayGlyph::Idle, "lailaisay — idle"), (true, true));
+        assert_eq!(
+            cache.diff(TrayGlyph::Idle, "lailaisay — idle"),
+            (false, false),
+            "identical status must not reset NSStatusItem icon or tooltip"
+        );
+        assert_eq!(
+            cache.diff(TrayGlyph::Idle, "lailaisay — pasted"),
+            (false, true),
+            "same glyph with new text must not rebuild RGBA icon"
+        );
+        assert_eq!(
+            cache.diff(TrayGlyph::Active, "lailaisay — recording"),
+            (true, true)
+        );
+        assert_eq!(
+            cache.diff(TrayGlyph::Active, "lailaisay — recording"),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn next_repaint_delay_sleeps_when_idle() {
+        assert_eq!(next_repaint_delay(false, false, false, false), None);
+        assert_eq!(
+            next_repaint_delay(true, false, false, false),
+            Some(Duration::from_millis(33))
+        );
+        assert_eq!(
+            next_repaint_delay(false, true, false, false),
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(
+            next_repaint_delay(false, false, true, false),
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(
+            next_repaint_delay(false, false, false, true),
+            Some(Duration::from_secs(2))
+        );
     }
 }

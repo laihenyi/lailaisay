@@ -165,6 +165,32 @@ pub fn relaunch_app() -> std::io::Result<()> {
     }
 }
 
+/// True when the Settings `NSWindow` ("lailaisay 設定") is actually visible on screen.
+pub fn is_settings_window_visible() -> bool {
+    use objc::runtime::{Object, BOOL, YES};
+    use objc::{class, msg_send, sel, sel_impl};
+    unsafe {
+        let app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
+        if app.is_null() {
+            return false;
+        }
+        let windows: *mut Object = msg_send![app, windows];
+        if windows.is_null() {
+            return false;
+        }
+        let count: usize = msg_send![windows, count];
+        for index in 0..count {
+            let window: *mut Object = msg_send![windows, objectAtIndex: index];
+            let title: *mut Object = msg_send![window, title];
+            if nsstring_to_rust(title).as_deref() == Some("lailaisay 設定") {
+                let vis: BOOL = msg_send![window, isVisible];
+                return vis == YES;
+            }
+        }
+        false
+    }
+}
+
 /// Accessory applications can leave their settings above another application's
 /// windows even at NSNormalWindowLevel. Yield once on app deactivation rather
 /// than repeatedly reordering on repaint. Use application activity (not key

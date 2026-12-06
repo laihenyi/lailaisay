@@ -51,7 +51,7 @@ Mac App Store 審核強制要求 App Sandbox。Developer ID 版（`macos/lailais
 | `macos/lailaisay-appstore.entitlements` | ✅ |
 | `macos/lailaisay-appstore.provisionprofile` | ✅ |
 | `Info.plist` `ITSAppUsesNonExemptEncryption = false`、`NSHumanReadableCopyright` | ✅ |
-| `Info.plist` `CFBundleShortVersionString` / `CFBundleVersion` | 目前 `1.3` / `8`（見 §5.0 歷程）；每次上傳 `CFBundleVersion` 必須遞增，`fastlane mac check_version` 會比對 |
+| `Info.plist` `CFBundleShortVersionString` / `CFBundleVersion` | 目前 `1.3` / `9`（見 §5.0 歷程）；每次上傳 `CFBundleVersion` 必須遞增，`fastlane mac check_version` 會比對 |
 | `scripts/package-macos-app.sh --app-store` | ✅ 建置 → 嵌入 profile → 沙盒簽署 → `productbuild` → `dist/lailaisay.pkg` |
 | `fastlane/Fastfile`（`mac` 平台 lanes） | ✅ |
 | 1024×1024 圖示 | ✅ `AppIcon.icns` 內含；App Store Connect 另需上傳同一張 1024×1024 PNG（無 alpha） |
