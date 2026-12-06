@@ -15,6 +15,7 @@ use lailaisay_core::{
 };
 use lailaisay_input::GrantStatus;
 
+mod dictionary_ui;
 mod onboarding_ui;
 pub use onboarding_ui::{OnboardingAction, OnboardingView};
 
@@ -134,9 +135,14 @@ pub struct SettingsForm {
     edit_hotkey: HotKey,
     pub enable_structured_output: bool,
     pub auto_learn_from_corrections: bool,
+    pub observe_post_paste_corrections: bool,
+    pub save_personal_corpus: bool,
     pub dictionary: CustomWordDictionary,
     pub new_original: String,
     pub new_replacement: String,
+    pub quick_fix_source: String,
+    pub quick_fix_draft: String,
+    pub quick_fix_save_corpus: bool,
     /// Linux fallback when zenity/kdialog is missing. Not persistable.
     pub dict_file_path: String,
     /// Last successfully loaded/saved persistable fields. Dictionary edits are excluded.
@@ -166,6 +172,8 @@ struct PersistableSnapshot {
     selected_model: String,
     enable_structured_output: bool,
     auto_learn_from_corrections: bool,
+    observe_post_paste_corrections: bool,
+    save_personal_corpus: bool,
 }
 
 /// macOS Privacy & Security panes opened from the 權限 list.
@@ -297,13 +305,27 @@ impl SettingsForm {
             edit_hotkey: settings.edit_hotkey.clone(),
             enable_structured_output: settings.enable_structured_output,
             auto_learn_from_corrections: settings.auto_learn_from_corrections,
+            observe_post_paste_corrections: settings.observe_post_paste_corrections,
+            save_personal_corpus: settings.save_personal_corpus,
             dictionary: CustomWordDictionary::default(),
             new_original: String::new(),
             new_replacement: String::new(),
+            quick_fix_source: String::new(),
+            quick_fix_draft: String::new(),
+            quick_fix_save_corpus: settings.save_personal_corpus,
             dict_file_path: String::new(),
             saved: PersistableSnapshot::default(),
             permissions_open_message: String::new(),
         };
+        if let Ok(pane) = std::env::var("TOK_INITIAL_PANE") {
+            match pane.trim().to_ascii_lowercase().as_str() {
+                "dict" | "dictionary" => form.pane = SettingsSection::Dict,
+                "ai" if ai_polish_supported() => form.pane = SettingsSection::Ai,
+                "whisper" | "model" => form.pane = SettingsSection::Whisper,
+                "perms" | "permissions" => form.pane = SettingsSection::Perms,
+                _ => {}
+            }
+        }
         form.refresh_models();
         form.mark_clean();
         form
@@ -340,6 +362,8 @@ impl SettingsForm {
             selected_model: self.selected_model.trim().to_string(),
             enable_structured_output: self.enable_structured_output,
             auto_learn_from_corrections: self.auto_learn_from_corrections,
+            observe_post_paste_corrections: self.observe_post_paste_corrections,
+            save_personal_corpus: self.save_personal_corpus,
         }
     }
 
@@ -442,6 +466,8 @@ impl SettingsForm {
         settings.minimum_key_time = self.minimum_key_time;
         settings.enable_structured_output = self.enable_structured_output;
         settings.auto_learn_from_corrections = self.auto_learn_from_corrections;
+        settings.observe_post_paste_corrections = self.observe_post_paste_corrections;
+        settings.save_personal_corpus = self.save_personal_corpus;
         settings.selected_whisper_model = if self.selected_model.trim().is_empty() {
             None
         } else {
@@ -578,7 +604,7 @@ impl SettingsForm {
                 self.show_general(ui);
                 FormAction::None
             }
-            SettingsSection::Dict => self.show_dictionary(ui),
+            SettingsSection::Dict => self.show_dictionary(ui, view.last_final),
             SettingsSection::Perms => {
                 self.show_permissions(ui);
                 FormAction::None
@@ -972,209 +998,6 @@ impl SettingsForm {
         } else {
             note(ui, "實際貼上的文字（潤稿或本機後援）。");
             show_readonly_block(ui, final_text, "尚無本次定稿");
-        }
-        action
-    }
-
-    fn show_dictionary(&mut self, ui: &mut Ui) -> FormAction {
-        let mut action = FormAction::None;
-        pane_heading(
-            ui,
-            "自訂辭典",
-            "管理專有名詞與常見辨識修正。搜尋規則，或新增「原文 → 取代」。",
-        );
-        switch_row(ui, &mut self.auto_learn_from_corrections, "自動學習");
-
-        let file_tools = egui::CollapsingHeader::new("匯入、匯出與檔案位置")
-            .id_salt("dictionary_files")
-            .show(ui, |ui| {
-                ui.add_space(8.0);
-                show_dictionary_file_card(
-                    ui,
-                    &lailaisay_core::custom_words_path(),
-                    self.dictionary.entries.len(),
-                );
-
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.spacing_mut().item_spacing.y = 8.0;
-                    if dictionary_reveal_supported()
-                        && tagged_secondary_button(ui, "lailaisay_dict_reveal", "在 Finder 顯示")
-                            .clicked()
-                    {
-                        action = FormAction::RevealDictionary;
-                    }
-                    if tagged_secondary_button(ui, "lailaisay_dict_reload", "重新載入").clicked()
-                    {
-                        action = FormAction::ReloadDictionary;
-                    }
-                    if tagged_secondary_button(ui, "lailaisay_dict_import", "匯入…").clicked() {
-                        action = FormAction::ImportDictionary;
-                    }
-                    if tagged_secondary_button(ui, "lailaisay_dict_export", "匯出…").clicked() {
-                        action = FormAction::ExportDictionary;
-                    }
-                });
-                note(ui, "匯入會合併同名原文。");
-                if cfg!(target_os = "linux") {
-                    ui.add_space(4.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.dict_file_path)
-                            .desired_width(ui.available_width())
-                            .hint_text("或貼上 JSON 路徑"),
-                    );
-                }
-            });
-        let _ = ui.interact(
-            file_tools.header_response.rect,
-            Id::new("lailaisay_dict_file_tools"),
-            Sense::hover(),
-        );
-        note(ui, "規則操作會立即儲存；可撤銷上次變更。");
-        ui.add_space(12.0);
-        let duplicate =
-            self.dictionary.entries.iter().enumerate().any(|(i, e)| {
-                Some(i) != self.editing_entry && e.original == self.new_original.trim()
-            });
-        let unsafe_digit_punct = is_unsafe_digit_list_to_punctuation(
-            self.new_original.trim(),
-            self.new_replacement.trim(),
-        );
-        ui.label(egui::RichText::new("新增規則").size(14.0).color(FG));
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            ui.add(
-                egui::TextEdit::singleline(&mut self.new_original)
-                    .desired_width(96.0)
-                    .hint_text("原文"),
-            );
-            ui.add(
-                egui::TextEdit::singleline(&mut self.new_replacement)
-                    .desired_width(96.0)
-                    .hint_text("取代"),
-            );
-            if ui
-                .add_enabled(
-                    !duplicate
-                        && !unsafe_digit_punct
-                        && !self.new_original.trim().is_empty()
-                        && !self.new_replacement.trim().is_empty(),
-                    egui::Button::new(if self.editing_entry.is_some() {
-                        "更新規則"
-                    } else {
-                        "新增"
-                    }),
-                )
-                .clicked()
-            {
-                let o = self.new_original.trim();
-                let r = self.new_replacement.trim();
-                if !o.is_empty() && !r.is_empty() && !is_unsafe_digit_list_to_punctuation(o, r) {
-                    self.dictionary_undo = Some(self.dictionary.clone());
-                    if let Some(index) = self.editing_entry.take() {
-                        if let Some(entry) = self.dictionary.entries.get_mut(index) {
-                            entry.original = o.into();
-                            entry.replacement = r.into();
-                        }
-                    } else {
-                        self.dictionary
-                            .add_entry(CustomWordEntry::replacement(o, r));
-                    }
-                    self.new_original.clear();
-                    self.new_replacement.clear();
-                    action = FormAction::SaveDictionary;
-                }
-            }
-        });
-        if duplicate {
-            danger_note(ui, "此原文已有規則，請搜尋並編輯原規則。");
-        }
-        if unsafe_digit_punct {
-            danger_note(ui, "數字列表不能被取代成標點，以免把 B12345 這類編號改壞。");
-        }
-        if self.editing_entry.is_some() && ui.button("取消編輯").clicked() {
-            self.editing_entry = None;
-            self.new_original.clear();
-            self.new_replacement.clear();
-        }
-        ui.add_space(6.0);
-        if secondary_button(ui, "加入上次 STT→定稿").clicked() {
-            action = FormAction::PromoteLast;
-        }
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label(format!("{} 條規則", self.dictionary.entries.len()));
-            ui.add(
-                egui::TextEdit::singleline(&mut self.dictionary_search)
-                    .hint_text("搜尋原文或取代文字")
-                    .desired_width(220.0),
-            );
-            if ui
-                .add_enabled(
-                    self.dictionary_undo.is_some(),
-                    egui::Button::new("撤銷上次變更"),
-                )
-                .clicked()
-            {
-                self.dictionary = self.dictionary_undo.take().unwrap();
-                self.editing_entry = None;
-                action = FormAction::SaveDictionary;
-            }
-        });
-        let query = self.dictionary_search.to_lowercase();
-        let mut remove = None;
-        let mut edit = None;
-        let mut visible = 0;
-        for (index, entry) in self.dictionary.entries.iter().enumerate() {
-            if !query.is_empty()
-                && !entry.original.to_lowercase().contains(&query)
-                && !entry.replacement.to_lowercase().contains(&query)
-            {
-                continue;
-            }
-            visible += 1;
-            ui.push_id(entry.id, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width((ui.available_width() - 130.0).max(140.0));
-                        ui.label(egui::RichText::new(&entry.original).strong());
-                        ui.label(format!(
-                            "→ {}{}",
-                            entry.replacement,
-                            if entry.is_enabled {
-                                ""
-                            } else {
-                                "（已停用）"
-                            }
-                        ));
-                    });
-                    if ui.button("編輯").clicked() {
-                        edit = Some(index);
-                    }
-                    if ui.button("刪除").clicked() {
-                        remove = Some(index);
-                    }
-                });
-                ui.separator();
-            });
-        }
-        if visible == 0 {
-            note(ui, "沒有符合的規則");
-        }
-        if let Some(index) = edit {
-            let entry = &self.dictionary.entries[index];
-            self.new_original = entry.original.clone();
-            self.new_replacement = entry.replacement.clone();
-            self.editing_entry = Some(index);
-            ui.scroll_to_rect(ui.min_rect(), Some(Align::Min));
-        }
-        if let Some(index) = remove {
-            self.dictionary_undo = Some(self.dictionary.clone());
-            self.dictionary.entries.remove(index);
-            self.editing_entry = None;
-            action = FormAction::SaveDictionary;
         }
         action
     }
@@ -2481,6 +2304,8 @@ pub enum FormAction {
     ReloadDictionary,
     ImportDictionary,
     ExportDictionary,
+    ApplyQuickFix,
+    SuppressLearned(uuid::Uuid),
 }
 const COMBO_POPUP_GAP: f32 = 2.0;
 /// Open the menu above the button when less than this many px remain below.

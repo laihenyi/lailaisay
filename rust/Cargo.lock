@@ -2464,10 +2464,12 @@ dependencies = [
  "lailaisay-stt",
  "objc",
  "rfd",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "tray-icon",
+ "uuid",
 ]
 
 [[package]]

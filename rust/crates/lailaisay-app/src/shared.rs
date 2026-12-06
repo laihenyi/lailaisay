@@ -1,14 +1,30 @@
 //! Live settings + a **resident** STT backend (load on start / model change only).
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
 use lailaisay_core::{
-    clean_whisper_tokens, should_skip_llm, whisper_decode_language, CorrectionStore,
-    CustomWordDictionary, LailaisaySettings, PhoneticGlossary,
+    clean_whisper_tokens, learnable_substitutions, personal_corpus_clips_dir,
+    personal_corpus_manifest_path, should_skip_llm, whisper_decode_language, AlignedHunk,
+    AppliedReplacement, BenchCase, CorrectionSignalSource, CorrectionStore, CustomWordDictionary,
+    EvidenceEvent, LailaisaySettings, PhoneticGlossary, PromotionStats, UncertainSpan,
 };
 use lailaisay_stt::{open_backend, BackendKind, TranscribeOptions, Transcriber};
+
+/// Maximum PCM samples kept in memory for the last utterance (5 min at 16 kHz).
+const MAX_LAST_PCM_SAMPLES: usize = 16_000 * 300;
+
+/// An AI-polish substitution awaiting post-paste verification before committing
+/// as a weighted `AiPolishReference` signal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingAiHunk {
+    pub original: String,
+    pub corrected: String,
+    pub stt_min_prob: Option<f32>,
+    pub app_bundle: Option<String>,
+}
 
 use crate::models::resolve_whisper_model;
 use crate::pipeline::{
@@ -46,6 +62,16 @@ pub struct SharedState {
     pub last_utterance_from_edit: bool,
     /// Captured at hotkey-down so paste can restore focus after a long LLM.
     pub paste_target: Option<lailaisay_paste::PasteTarget>,
+    /// Last dictated 16 kHz mono PCM (capped at 5 min; cleared on cancel).
+    pub last_pcm_16k: Option<Vec<f32>>,
+    /// Dictionary replacements applied during the last dictation (for revert detection).
+    pub last_applied_replacements: Vec<AppliedReplacement>,
+    /// Foreground bundle ID of the last dictation.
+    pub last_app_bundle: Option<String>,
+    /// AI polish hunks awaiting post-paste non-revert confirmation.
+    pub pending_ai_hunks: Vec<PendingAiHunk>,
+    /// Monotonic counter incremented when a non-empty dictation finishes pasting.
+    pub post_paste_ready_seq: u64,
 }
 
 impl SharedState {
@@ -66,6 +92,11 @@ impl SharedState {
             utterance_count: 0,
             last_utterance_from_edit: false,
             paste_target: None,
+            last_pcm_16k: None,
+            last_applied_replacements: Vec::new(),
+            last_app_bundle: None,
+            pending_ai_hunks: Vec::new(),
+            post_paste_ready_seq: 0,
         }
     }
 
@@ -384,21 +415,77 @@ pub fn spawn_worker(shared: Arc<Mutex<SharedState>>, rx: mpsc::Receiver<Work>) {
                             Ok(out) => {
                                 let text = out.polished.clone();
                                 let note = out.note.clone();
+                                let app_bundle = ctx
+                                    .paste_target
+                                    .as_ref()
+                                    .map(|t| t.bundle_id.clone())
+                                    .filter(|s| !s.is_empty());
+                                let uncertain_spans = transcript.uncertain_spans();
+                                let ai_hunks = build_pending_ai_hunks(
+                                    &out.local,
+                                    &out.polished,
+                                    &uncertain_spans,
+                                    transcript.min_prob(),
+                                    app_bundle.as_deref(),
+                                );
+                                let now_unix = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_secs())
+                                    .unwrap_or(0);
+                                let defer_ai_for_observer = cfg!(all(
+                                    target_os = "macos",
+                                    not(feature = "appstore")
+                                )) && ctx.settings.observe_post_paste_corrections
+                                    && !text.trim().is_empty();
+
                                 if let Ok(mut g) = shared.lock() {
                                     g.set_last_utterance(
                                         out.local.clone(),
                                         out.polished.clone(),
                                         out.note.clone(),
                                     );
+                                    g.last_pcm_16k = if pcm.len() <= MAX_LAST_PCM_SAMPLES {
+                                        Some(pcm)
+                                    } else {
+                                        None
+                                    };
+                                    g.last_applied_replacements = out.applied_replacements.clone();
+                                    g.last_app_bundle = app_bundle.clone();
+
+                                    let mut dict_dirty = false;
+                                    for ar in &out.applied_replacements {
+                                        g.dictionary.record_hit(
+                                            ar.entry_id,
+                                            app_bundle.as_deref(),
+                                            now_unix,
+                                        );
+                                        dict_dirty = true;
+                                    }
+
                                     if ctx.settings.auto_learn_from_corrections {
-                                        let mut store = CorrectionStore::load_default();
-                                        store.record_pair(&transcript.text, &text);
-                                        if store.promote_ready(&mut g.dictionary) > 0 {
-                                            let _ = g
-                                                .dictionary
-                                                .save_path(&lailaisay_core::custom_words_path());
+                                        if defer_ai_for_observer {
+                                            g.pending_ai_hunks = ai_hunks;
+                                        } else {
+                                            g.pending_ai_hunks.clear();
+                                            let stats = commit_ai_polish_hunks(
+                                                &ai_hunks,
+                                                &mut g.dictionary,
+                                            );
+                                            if stats.total() > 0 {
+                                                dict_dirty = true;
+                                            }
                                         }
-                                        let _ = store.save_default();
+                                    } else {
+                                        g.pending_ai_hunks.clear();
+                                    }
+                                    if dict_dirty {
+                                        let _ = g
+                                            .dictionary
+                                            .save_path(&lailaisay_core::custom_words_path());
+                                    }
+                                    if !text.trim().is_empty() {
+                                        g.post_paste_ready_seq =
+                                            g.post_paste_ready_seq.wrapping_add(1);
                                     }
                                 }
                                 tracing::info!("result: {text}");
@@ -432,6 +519,175 @@ pub fn spawn_worker(shared: Arc<Mutex<SharedState>>, rx: mpsc::Receiver<Work>) {
             eprintln!("[lailaisay-app] worker stopped: command channel closed");
         });
     });
+}
+
+/// Extract phonetic `AlignedHunk`s from `local -> polished` and pair each with
+/// its minimum overlapping acoustic token probability from `uncertain_spans`.
+pub fn build_pending_ai_hunks(
+    local: &str,
+    polished: &str,
+    uncertain_spans: &[UncertainSpan],
+    transcript_min_prob: Option<f32>,
+    app_bundle: Option<&str>,
+) -> Vec<PendingAiHunk> {
+    if local.trim().is_empty() || polished.trim().is_empty() || local == polished {
+        return Vec::new();
+    }
+    learnable_substitutions(local, polished)
+        .into_iter()
+        .map(|h| {
+            let prob = lookup_hunk_min_prob(&h, uncertain_spans, transcript_min_prob);
+            PendingAiHunk {
+                original: h.original,
+                corrected: h.corrected,
+                stt_min_prob: prob,
+                app_bundle: app_bundle.map(str::to_string),
+            }
+        })
+        .collect()
+}
+
+fn lookup_hunk_min_prob(
+    hunk: &AlignedHunk,
+    spans: &[UncertainSpan],
+    fallback_min: Option<f32>,
+) -> Option<f32> {
+    let mut best: Option<f32> = None;
+    for sp in spans {
+        let overlaps_text = !sp.text.is_empty()
+            && (sp.text.contains(&hunk.original) || hunk.original.contains(sp.text.as_str()));
+        let overlaps_range =
+            sp.char_start < hunk.orig_char_range.end && hunk.orig_char_range.start < sp.char_end;
+        if overlaps_text || overlaps_range {
+            best = Some(match best {
+                Some(cur) => cur.min(sp.min_prob),
+                None => sp.min_prob,
+            });
+        }
+    }
+    best.or(fallback_min)
+}
+
+/// Commit verified (non-reverted) AI-polish hunks into `CorrectionStore` and
+/// promote any records crossing Prompt/Replacement tiers into `dict`.
+pub fn commit_ai_polish_hunks(
+    hunks: &[PendingAiHunk],
+    dict: &mut CustomWordDictionary,
+) -> PromotionStats {
+    if hunks.is_empty() {
+        return PromotionStats::default();
+    }
+    let mut store = CorrectionStore::load_default();
+    let mut recorded = false;
+    for h in hunks {
+        if store
+            .record_evidence(EvidenceEvent {
+                original: &h.original,
+                corrected: &h.corrected,
+                source: CorrectionSignalSource::AiPolishReference,
+                stt_min_prob: h.stt_min_prob,
+                app_bundle: h.app_bundle.as_deref(),
+            })
+            .is_some()
+        {
+            recorded = true;
+        }
+    }
+    if !recorded {
+        return PromotionStats::default();
+    }
+    let stats = store.promote_ready_tiered(dict);
+    let _ = store.save_default();
+    stats
+}
+
+/// Append a user-verified `(pcm_16k, reference)` sample into `personal_corpus/`
+/// and prune the oldest clips if the manifest exceeds `max_clips`.
+pub fn append_personal_corpus_entry(
+    pcm_16k: &[f32],
+    reference: &str,
+    max_clips: u32,
+    tags: &[&str],
+) -> std::io::Result<PathBuf> {
+    let clips_dir = personal_corpus_clips_dir();
+    std::fs::create_dir_all(&clips_dir)?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let rel_audio = format!("clips/{id}.wav");
+    let wav_path = clips_dir.join(format!("{id}.wav"));
+    write_pcm16_wav(&wav_path, pcm_16k, lailaisay_stt::WHISPER_SAMPLE_RATE)?;
+
+    let case = BenchCase {
+        id: id.clone(),
+        audio_path: Some(rel_audio),
+        raw_stt: None,
+        segments: Vec::new(),
+        app_bundle: None,
+        cursor_context: None,
+        expected_local: reference.trim().to_string(),
+        expected_final: Some(reference.trim().to_string()),
+        tags: tags.iter().map(|s| (*s).to_string()).collect(),
+    };
+    let manifest_path = personal_corpus_manifest_path();
+    if let Some(parent) = manifest_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut lines: Vec<String> = if manifest_path.exists() {
+        std::fs::read_to_string(&manifest_path)?
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(str::to_string)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let line = serde_json::to_string(&case)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    lines.push(line);
+
+    let cap = max_clips.max(1) as usize;
+    if lines.len() > cap {
+        let drop_n = lines.len() - cap;
+        for old in lines.drain(..drop_n) {
+            if let Ok(old_case) = serde_json::from_str::<BenchCase>(&old) {
+                if let Some(rel) = old_case.audio_path {
+                    if let Some(parent) = manifest_path.parent() {
+                        let _ = std::fs::remove_file(parent.join(rel));
+                    }
+                }
+            }
+        }
+    }
+    let mut f = std::fs::File::create(&manifest_path)?;
+    for l in &lines {
+        writeln!(f, "{l}")?;
+    }
+    Ok(wav_path)
+}
+
+fn write_pcm16_wav(path: &std::path::Path, samples: &[f32], sample_rate: u32) -> std::io::Result<()> {
+    let data_bytes = (samples.len() * 2) as u32;
+    let riff_size = 36u32.saturating_add(data_bytes);
+    let byte_rate = sample_rate * 2;
+    let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&riff_size.to_le_bytes());
+    buf.extend_from_slice(b"WAVE");
+    buf.extend_from_slice(b"fmt ");
+    buf.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+    buf.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    buf.extend_from_slice(&1u16.to_le_bytes()); // mono
+    buf.extend_from_slice(&sample_rate.to_le_bytes());
+    buf.extend_from_slice(&byte_rate.to_le_bytes());
+    buf.extend_from_slice(&2u16.to_le_bytes()); // block align
+    buf.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&data_bytes.to_le_bytes());
+    for &s in samples {
+        let clamped = s.clamp(-1.0, 1.0);
+        let q = (clamped * i16::MAX as f32).round() as i16;
+        buf.extend_from_slice(&q.to_le_bytes());
+    }
+    std::fs::write(path, buf)
 }
 
 #[cfg(test)]

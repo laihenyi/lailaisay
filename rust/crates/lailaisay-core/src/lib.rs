@@ -5,6 +5,7 @@
 pub mod chinese;
 pub mod corrections;
 pub mod custom_words;
+pub mod diff_align;
 pub mod error;
 pub mod eval;
 pub mod hallucination;
@@ -21,14 +22,18 @@ pub mod tokens;
 
 pub use chinese::{contains_chinese, is_chinese_character, to_traditional};
 pub use corrections::{
-    infer_substitution, learnable_substitution, CorrectionRecord, CorrectionStore,
-    LEARNING_THRESHOLD,
+    infer_substitution, learnable_substitution, learnable_substitutions, CorrectionRecord,
+    CorrectionSignalSource, CorrectionStore, EvidenceEvent, PromotionStats, PromotionTier,
+    SuppressedPair, AI_POLISH_LOW_CONF_THRESHOLD, LEARNING_THRESHOLD, PROMPT_PROMOTION_THRESHOLD,
+    REPLACEMENT_PROMOTION_THRESHOLD,
 };
 pub use custom_words::{
-    estimate_whisper_tokens, is_unsafe_digit_list_to_punctuation, CustomWordDictionary,
-    CustomWordEntry, DictionaryMergeStats, EntrySource, EntryType, VocabSelectionContext,
-    POLISH_VOCAB_MAX_TERMS, WHISPER_PROMPT_MAX_TERMS, WHISPER_PROMPT_TOKEN_BUDGET,
+    estimate_whisper_tokens, is_unsafe_digit_list_to_punctuation, AppliedReplacement,
+    CustomWordDictionary, CustomWordEntry, DictionaryMergeStats, EntrySource, EntryType,
+    VocabSelectionContext, POLISH_VOCAB_MAX_TERMS, WHISPER_PROMPT_MAX_TERMS,
+    WHISPER_PROMPT_TOKEN_BUDGET,
 };
+pub use diff_align::{extract_aligned_hunks, AlignedHunk};
 pub use error::LailaisayError;
 pub use eval::{
     aggregate_report, check_regression, evaluate_sample, evaluate_sample_against,
@@ -60,11 +65,12 @@ pub use phonetic::{
     HIGH_CONFIDENCE_THRESHOLD, LOW_CONFIDENCE_THRESHOLD,
 };
 pub use pipeline::{
-    apply_post_llm_terms, assemble_dictate_user_message, build_ask_prompt, build_edit_prompt,
+    apply_post_llm_terms, apply_post_llm_terms_traced, assemble_dictate_user_message,
+    assemble_dictate_user_message_ex, build_ask_prompt, build_edit_prompt,
     build_enhancement_prompt, build_enhancement_prompt_ex, effective_output_language,
     llm_rejected_as_translation, needs_mixed_language_preserve, polish_few_shot_enabled,
-    post_process, post_process_with_context, prepare_dictate_text, should_skip_llm,
-    should_translate_output, structure_spoken_lists, whisper_decode_language,
+    post_process, post_process_traced, post_process_with_context, prepare_dictate_text,
+    should_skip_llm, should_translate_output, structure_spoken_lists, whisper_decode_language,
     whisper_initial_prompt, whisper_initial_prompt_with_budget, EnhancementPromptOptions,
     PostProcessOptions, LANGUAGE_LOCK_SUFFIX, LLM_MIN_CHARS, MIXED_LANGUAGE_PRESERVE,
     POLISH_FEWSHOT_ZH, RAW_TRANSCRIPT_CLOSE, RAW_TRANSCRIPT_OPEN, RAW_TRANSCRIPT_PREAMBLE,

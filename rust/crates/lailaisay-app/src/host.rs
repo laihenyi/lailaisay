@@ -160,6 +160,22 @@ pub fn run_with(mut opts: RuntimeOpts) -> Result<()> {
     result
 }
 
+#[cfg(all(target_os = "macos", not(feature = "appstore")))]
+const POST_PASTE_WINDOW: Duration = Duration::from_secs(12);
+#[cfg(all(target_os = "macos", not(feature = "appstore")))]
+const POST_PASTE_POLL: Duration = Duration::from_secs(2);
+
+#[cfg(all(target_os = "macos", not(feature = "appstore")))]
+struct PostPasteObserver {
+    baseline_bundle: String,
+    baseline_value: String,
+    latest_value: String,
+    applied_replacements: Vec<lailaisay_core::AppliedReplacement>,
+    pending_ai_hunks: Vec<crate::shared::PendingAiHunk>,
+    started_at: Instant,
+    last_poll_at: Instant,
+}
+
 #[allow(dead_code)] // tap / delayed-start fields are live on macOS
 struct LailaisayHost {
     opts: RuntimeOpts,
@@ -193,9 +209,15 @@ struct LailaisayHost {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     settings_id: Option<MenuId>,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
+    quick_fix_id: Option<MenuId>,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     edit_help_id: Option<MenuId>,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     quit_id: Option<MenuId>,
+    #[cfg(all(target_os = "macos", not(feature = "appstore")))]
+    post_paste_observer: Option<PostPasteObserver>,
+    #[cfg(all(target_os = "macos", not(feature = "appstore")))]
+    last_observed_seq: u64,
     pending_is_edit: bool,
     edit_selection: Option<String>,
     onboarding_active: bool,
@@ -262,9 +284,15 @@ impl LailaisayHost {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             settings_id: None,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
+            quick_fix_id: None,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             edit_help_id: None,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             quit_id: None,
+            #[cfg(all(target_os = "macos", not(feature = "appstore")))]
+            post_paste_observer: None,
+            #[cfg(all(target_os = "macos", not(feature = "appstore")))]
+            last_observed_seq: 0,
             pending_is_edit: false,
             edit_selection: None,
             onboarding_active: false,
@@ -273,7 +301,9 @@ impl LailaisayHost {
             trial_baseline: None,
             probe_cache: None,
             reminder: false,
-            onboarding_dismissed: false,
+            onboarding_dismissed: std::env::var("TOK_INITIAL_PANE")
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false),
             #[cfg(all(target_os = "macos", not(feature = "appstore")))]
             tap_retry_at: None,
         };
@@ -283,9 +313,22 @@ impl LailaisayHost {
 
     #[allow(dead_code)] // tray 「開啟設定」 on macOS / Windows; Linux starts visible
     fn open_settings(&mut self, ctx: &egui::Context) {
+        self.open_settings_at(ctx, None);
+    }
+
+    #[allow(dead_code)] // tray 「修正上一句並學習…」 opens Dict pane directly
+    fn open_settings_at(
+        &mut self,
+        ctx: &egui::Context,
+        pane: Option<crate::settings_ui::SettingsSection>,
+    ) {
         if let Ok(g) = self.shared.lock() {
             self.form = SettingsForm::from_settings(&g.settings);
             self.form.load_dictionary(&g.dictionary);
+        }
+        if let Some(p) = pane {
+            self.form.pane = p;
+            self.onboarding_dismissed = true;
         }
         self.refresh_onboarding();
         self.settings_visible = true;
@@ -327,6 +370,8 @@ impl LailaisayHost {
             FormAction::ReloadDictionary => self.reload_dictionary(),
             FormAction::ImportDictionary => self.import_dictionary(),
             FormAction::ExportDictionary => self.export_dictionary(),
+            FormAction::ApplyQuickFix => self.apply_quick_fix(),
+            FormAction::SuppressLearned(id) => self.suppress_learned_entry(id),
         }
     }
 
@@ -482,7 +527,16 @@ impl LailaisayHost {
             self.form.save_message = "尚無 STT→定稿可加入。請先說一次。".into();
             return;
         }
-        if let Some((orig, corr)) = lailaisay_core::infer_substitution(&stt, &final_text) {
+        let hunks = lailaisay_core::learnable_substitutions(&stt, &final_text);
+        if !hunks.is_empty() {
+            self.form.dictionary_undo = Some(self.form.dictionary.clone());
+            for h in hunks {
+                let mut e = lailaisay_core::CustomWordEntry::replacement(h.original, h.corrected);
+                e.source = lailaisay_core::EntrySource::Learned;
+                self.form.dictionary.add_entry(e);
+            }
+            self.save_dictionary();
+        } else if let Some((orig, corr)) = lailaisay_core::infer_substitution(&stt, &final_text) {
             let mut e = lailaisay_core::CustomWordEntry::replacement(orig, corr);
             e.source = lailaisay_core::EntrySource::Learned;
             self.form.dictionary_undo = Some(self.form.dictionary.clone());
@@ -491,6 +545,131 @@ impl LailaisayHost {
         } else {
             self.form.save_message = "上次變更不是明確的單一代換。".into();
         }
+    }
+
+    fn apply_quick_fix(&mut self) {
+        let draft = self.form.quick_fix_draft.trim().to_string();
+        if draft.is_empty() {
+            return;
+        }
+        let (last_final, applied_repls, app_bundle, pcm, max_clips, save_corpus_setting) = {
+            let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                g.last_final.clone(),
+                g.last_applied_replacements.clone(),
+                g.last_app_bundle.clone(),
+                g.last_pcm_16k.clone(),
+                g.settings.personal_corpus_max_clips,
+                g.settings.save_personal_corpus,
+            )
+        };
+        if last_final.trim().is_empty() || draft == last_final.trim() {
+            self.form.save_message = "文字未變更。".into();
+            return;
+        }
+
+        let hunks = lailaisay_core::extract_aligned_hunks(last_final.trim(), &draft);
+        let mut store = lailaisay_core::CorrectionStore::load_default();
+        self.form.dictionary_undo = Some(self.form.dictionary.clone());
+        let mut reverted = 0usize;
+        let mut learned_events = 0usize;
+
+        for h in &hunks {
+            let is_revert = applied_repls.iter().any(|ar| {
+                ar.source == lailaisay_core::EntrySource::Learned
+                    && ar.replacement == h.original
+                    && ar.original == h.corrected
+            });
+            if is_revert {
+                if store.revert_and_suppress(
+                    &h.corrected,
+                    &h.original,
+                    "quick_fix_revert",
+                    &mut self.form.dictionary,
+                ) {
+                    reverted += 1;
+                }
+            } else if store
+                .record_evidence(lailaisay_core::EvidenceEvent {
+                    original: &h.original,
+                    corrected: &h.corrected,
+                    source: lailaisay_core::CorrectionSignalSource::UserExplicit,
+                    stt_min_prob: None,
+                    app_bundle: app_bundle.as_deref(),
+                })
+                .is_some()
+            {
+                learned_events += 1;
+            }
+        }
+        let promo = store.promote_ready_tiered(&mut self.form.dictionary);
+        let _ = store.save_default();
+        self.save_dictionary();
+
+        let _ = lailaisay_paste::copy_text(&draft);
+        if let Ok(mut g) = self.shared.lock() {
+            g.last_final = draft.clone();
+            g.pending_ai_hunks.clear();
+        }
+        self.form.quick_fix_source = draft.clone();
+
+        let mut corpus_note = String::new();
+        if (self.form.quick_fix_save_corpus || save_corpus_setting) && pcm.is_some() {
+            if let Some(samples) = pcm.as_deref() {
+                if crate::shared::append_personal_corpus_entry(
+                    samples,
+                    &draft,
+                    max_clips,
+                    &["quick_fix"],
+                )
+                .is_ok()
+                {
+                    corpus_note = "；已存入本機語料".into();
+                }
+            }
+        }
+
+        self.form.save_message = if reverted > 0 {
+            format!(
+                "已複製修正文字，停用並封鎖 {reverted} 條誤學規則、學習 {} 條規則{corpus_note}",
+                promo.total().max(learned_events)
+            )
+        } else if promo.total() > 0 || learned_events > 0 {
+            format!(
+                "已複製修正文字，並學習 {} 條規則{corpus_note}",
+                promo.total().max(learned_events)
+            )
+        } else {
+            format!("已複製修正文字（無符合近音規則）{corpus_note}")
+        };
+    }
+
+    fn suppress_learned_entry(&mut self, id: uuid::Uuid) {
+        let Some(entry) = self
+            .form
+            .dictionary
+            .entries
+            .iter()
+            .find(|e| e.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        self.form.dictionary_undo = Some(self.form.dictionary.clone());
+        let mut store = lailaisay_core::CorrectionStore::load_default();
+        store.revert_and_suppress(
+            &entry.original,
+            &entry.replacement,
+            "user_suppressed",
+            &mut self.form.dictionary,
+        );
+        self.form.dictionary.disable_entry(id);
+        let _ = store.save_default();
+        self.save_dictionary();
+        self.form.save_message = format!(
+            "已停用並封鎖「{} → {}」，不會再自動重學",
+            entry.original, entry.replacement
+        );
     }
 
     fn save_settings(&mut self) {
@@ -860,6 +1039,8 @@ impl LailaisayHost {
     fn apply_session_action(&mut self, action: SessionAction) {
         match action {
             SessionAction::ArmDelayedStart => {
+                #[cfg(all(target_os = "macos", not(feature = "appstore")))]
+                self.flush_post_paste_observer();
                 self.flush_pending_tail();
                 self.pending_is_edit = self.session.recording_edit;
                 // Open capture immediately on key-down so the first 200ms syllable
@@ -894,10 +1075,15 @@ impl LailaisayHost {
                 if let Some(r) = self.live.take() {
                     r.cancel();
                 }
+                if let Ok(mut g) = self.shared.lock() {
+                    g.last_pcm_16k = None;
+                }
                 set_shared_status(&self.shared, "idle");
                 self.sync_status_feedback();
             }
             SessionAction::StartNow => {
+                #[cfg(all(target_os = "macos", not(feature = "appstore")))]
+                self.flush_post_paste_observer();
                 self.flush_pending_tail();
                 self.pending_is_edit = self.session.recording_edit;
                 self.show_hold_feedback();
@@ -935,6 +1121,9 @@ impl LailaisayHost {
                 #[cfg(feature = "mic")]
                 if let Some(r) = self.live.take() {
                     r.cancel();
+                }
+                if let Ok(mut g) = self.shared.lock() {
+                    g.last_pcm_16k = None;
                 }
                 set_shared_status(&self.shared, "idle");
                 self.sync_status_feedback();
@@ -1173,10 +1362,11 @@ impl LailaisayHost {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn attach_tray(&mut self) {
         match build_tray() {
-            Ok((t, status_i, sid, eid, qid)) => {
+            Ok((t, status_i, sid, qfid, eid, qid)) => {
                 self.tray = Some(t);
                 self.status_item = Some(status_i);
                 self.settings_id = Some(sid);
+                self.quick_fix_id = Some(qfid);
                 self.edit_help_id = Some(eid);
                 self.quit_id = Some(qid);
             }
@@ -1240,6 +1430,8 @@ impl LailaisayHost {
         while let Ok(ev) = rx.try_recv() {
             if self.settings_id.as_ref() == Some(&ev.id) {
                 self.open_settings(ctx);
+            } else if self.quick_fix_id.as_ref() == Some(&ev.id) {
+                self.open_settings_at(ctx, Some(crate::settings_ui::SettingsSection::Dict));
             } else if self.edit_help_id.as_ref() == Some(&ev.id) {
                 set_shared_status(&self.shared, crate::desktop::tray_edit_label());
                 self.open_settings(ctx);
@@ -1248,6 +1440,189 @@ impl LailaisayHost {
                 self.should_quit = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+        }
+    }
+
+    #[cfg(all(target_os = "macos", not(feature = "appstore")))]
+    fn poll_post_paste_observer(&mut self) {
+        let now = Instant::now();
+        // Check if a new dictation finished pasting.
+        let new_ready = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|g| {
+                if g.post_paste_ready_seq != self.last_observed_seq {
+                    Some((
+                        g.post_paste_ready_seq,
+                        g.settings.auto_learn_from_corrections
+                            && g.settings.observe_post_paste_corrections,
+                        g.last_applied_replacements.clone(),
+                        g.pending_ai_hunks.clone(),
+                    ))
+                } else {
+                    None
+                }
+            });
+
+        if let Some((seq, enabled, applied, pending_ai)) = new_ready {
+            // Flush any previous observer first.
+            self.flush_post_paste_observer();
+            self.last_observed_seq = seq;
+
+            if enabled {
+                if let Some(snap) = lailaisay_paste::read_focused_field_snapshot() {
+                    if !lailaisay_paste::is_ax_flaky_terminal_bundle(&snap.bundle_id) {
+                        self.post_paste_observer = Some(PostPasteObserver {
+                            baseline_bundle: snap.bundle_id,
+                            baseline_value: snap.value.clone(),
+                            latest_value: snap.value,
+                            applied_replacements: applied,
+                            pending_ai_hunks: pending_ai,
+                            started_at: now,
+                            last_poll_at: now,
+                        });
+                    } else if let Ok(mut g) = self.shared.lock() {
+                        let stats =
+                            crate::shared::commit_ai_polish_hunks(&pending_ai, &mut g.dictionary);
+                        g.pending_ai_hunks.clear();
+                        if stats.total() > 0 {
+                            let _ = g
+                                .dictionary
+                                .save_path(&lailaisay_core::custom_words_path());
+                        }
+                    }
+                } else if let Ok(mut g) = self.shared.lock() {
+                    let stats =
+                        crate::shared::commit_ai_polish_hunks(&pending_ai, &mut g.dictionary);
+                    g.pending_ai_hunks.clear();
+                    if stats.total() > 0 {
+                        let _ = g
+                            .dictionary
+                            .save_path(&lailaisay_core::custom_words_path());
+                    }
+                }
+            }
+        }
+
+        let should_flush = if let Some(obs) = self.post_paste_observer.as_mut() {
+            if now.duration_since(obs.last_poll_at) >= POST_PASTE_POLL {
+                obs.last_poll_at = now;
+                match lailaisay_paste::read_focused_field_snapshot() {
+                    Some(snap) if snap.bundle_id == obs.baseline_bundle => {
+                        obs.latest_value = snap.value;
+                        now.duration_since(obs.started_at) >= POST_PASTE_WINDOW
+                    }
+                    _ => true,
+                }
+            } else {
+                now.duration_since(obs.started_at) >= POST_PASTE_WINDOW
+            }
+        } else {
+            false
+        };
+
+        if should_flush {
+            self.flush_post_paste_observer();
+        }
+    }
+
+    #[cfg(all(target_os = "macos", not(feature = "appstore")))]
+    fn flush_post_paste_observer(&mut self) {
+        let Some(mut obs) = self.post_paste_observer.take() else {
+            return;
+        };
+        if let Some(snap) = lailaisay_paste::read_focused_field_snapshot() {
+            if snap.bundle_id == obs.baseline_bundle {
+                obs.latest_value = snap.value;
+            }
+        }
+        let user_hunks = if obs.latest_value != obs.baseline_value {
+            lailaisay_core::extract_aligned_hunks(&obs.baseline_value, &obs.latest_value)
+        } else {
+            Vec::new()
+        };
+
+        let mut store = lailaisay_core::CorrectionStore::load_default();
+        let mut dict_dirty = false;
+        let mut store_dirty = false;
+
+        if let Ok(mut g) = self.shared.lock() {
+            let mut reverted_ai: Vec<(String, String)> = Vec::new();
+            for h in &user_hunks {
+                let reverted_learned = obs.applied_replacements.iter().any(|ar| {
+                    ar.source == lailaisay_core::EntrySource::Learned
+                        && ar.replacement == h.original
+                        && ar.original == h.corrected
+                });
+                let reverted_pending_ai = obs
+                    .pending_ai_hunks
+                    .iter()
+                    .any(|ai| ai.corrected == h.original && ai.original == h.corrected);
+
+                if reverted_learned || reverted_pending_ai {
+                    if store.revert_and_suppress(
+                        &h.corrected,
+                        &h.original,
+                        "post_paste_revert",
+                        &mut g.dictionary,
+                    ) {
+                        store_dirty = true;
+                        dict_dirty = true;
+                        if reverted_pending_ai {
+                            reverted_ai.push((h.corrected.clone(), h.original.clone()));
+                        }
+                    }
+                } else if store
+                    .record_evidence(lailaisay_core::EvidenceEvent {
+                        original: &h.original,
+                        corrected: &h.corrected,
+                        source: lailaisay_core::CorrectionSignalSource::UserPostPaste,
+                        stt_min_prob: None,
+                        app_bundle: Some(obs.baseline_bundle.as_str()),
+                    })
+                    .is_some()
+                {
+                    store_dirty = true;
+                }
+            }
+
+            // Commit remaining non-reverted AI polish hunks.
+            for ai in &obs.pending_ai_hunks {
+                if reverted_ai
+                    .iter()
+                    .any(|(o, c)| o == &ai.original && c == &ai.corrected)
+                {
+                    continue;
+                }
+                if store
+                    .record_evidence(lailaisay_core::EvidenceEvent {
+                        original: &ai.original,
+                        corrected: &ai.corrected,
+                        source: lailaisay_core::CorrectionSignalSource::AiPolishReference,
+                        stt_min_prob: ai.stt_min_prob,
+                        app_bundle: ai.app_bundle.as_deref(),
+                    })
+                    .is_some()
+                {
+                    store_dirty = true;
+                }
+            }
+
+            if store_dirty {
+                let stats = store.promote_ready_tiered(&mut g.dictionary);
+                if stats.total() > 0 {
+                    dict_dirty = true;
+                }
+                let _ = store.save_default();
+            }
+            if dict_dirty {
+                let _ = g
+                    .dictionary
+                    .save_path(&lailaisay_core::custom_words_path());
+                self.form.load_dictionary(&g.dictionary);
+            }
+            g.pending_ai_hunks.clear();
         }
     }
 
@@ -1348,6 +1723,8 @@ impl eframe::App for LailaisayHost {
         self.poll_download();
         self.poll_onboarding();
         self.poll_session();
+        #[cfg(all(target_os = "macos", not(feature = "appstore")))]
+        self.poll_post_paste_observer();
 
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         self.sync_tray_status();
@@ -1376,6 +1753,8 @@ impl eframe::App for LailaisayHost {
         }
 
         if self.should_quit {
+            #[cfg(all(target_os = "macos", not(feature = "appstore")))]
+            self.flush_post_paste_observer();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 

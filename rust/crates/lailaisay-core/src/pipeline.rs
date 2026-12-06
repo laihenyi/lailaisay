@@ -1,6 +1,6 @@
 use crate::chinese::{contains_chinese, is_chinese_character, to_traditional};
 use crate::custom_words::{
-    estimate_whisper_tokens, CustomWordDictionary, VocabSelectionContext,
+    estimate_whisper_tokens, AppliedReplacement, CustomWordDictionary, VocabSelectionContext,
     WHISPER_PROMPT_TOKEN_BUDGET,
 };
 use crate::hallucination::{is_likely_hallucination, strip_common_hallucination_phrases};
@@ -8,7 +8,7 @@ use crate::output_language_command::apply_spoken_translate_command;
 use crate::phonetic::{PhoneticGlossary, PhoneticMatcher};
 use crate::punctuation::{
     collapse_repeated_punctuation, punctuated_text, sanitize_transcription_segments,
-    TranscriptionSegment,
+    TranscriptionSegment, UncertainSpan,
 };
 use crate::settings::{
     is_stock_enhancement_prompt, AiEnhancementMode, AiPolishStyle, LailaisaySettings, OutputStyle,
@@ -42,8 +42,17 @@ pub fn post_process_with_context(
     opts: PostProcessOptions<'_>,
     app_bundle: Option<&str>,
 ) -> String {
+    post_process_traced(raw, opts, app_bundle).0
+}
+
+/// Same as [`post_process_with_context`], also returning all dictionary replacements that fired.
+pub fn post_process_traced(
+    raw: &str,
+    opts: PostProcessOptions<'_>,
+    app_bundle: Option<&str>,
+) -> (String, Vec<AppliedReplacement>) {
     if raw.trim().is_empty() && opts.segments.is_none() {
-        return String::new();
+        return (String::new(), Vec::new());
     }
 
     let sanitized_segments = opts.segments.map(sanitize_transcription_segments);
@@ -68,7 +77,7 @@ pub fn post_process_with_context(
 
     text = clean_whisper_tokens(&text);
     if text.is_empty() {
-        return text;
+        return (text, Vec::new());
     }
 
     let settings = opts.settings;
@@ -93,7 +102,8 @@ pub fn post_process_with_context(
         text = processor.process(&text, &tp);
     }
 
-    text = opts.dictionary.apply_replacements(&text);
+    let (replaced, applied) = opts.dictionary.apply_replacements_traced(&text);
+    text = replaced;
     let matcher = PhoneticMatcher::build(opts.glossary, opts.dictionary);
     text = matcher.correct_with_context(&text, sanitized_segments.as_deref(), app_bundle);
 
@@ -115,9 +125,9 @@ pub fn post_process_with_context(
     }
     let trimmed = text.trim().to_string();
     if is_likely_hallucination(&trimmed) {
-        String::new()
+        (String::new(), applied)
     } else {
-        trimmed
+        (trimmed, applied)
     }
 }
 
@@ -348,6 +358,17 @@ without the tags.";
 /// When mixed CN/EN or English spans are detected (and this is not a translate
 /// pass), append [`MIXED_LANGUAGE_PRESERVE`] so the model keeps code-switching.
 pub fn assemble_dictate_user_message(text: &str, context: Option<&str>, translate: bool) -> String {
+    assemble_dictate_user_message_ex(text, context, translate, &[])
+}
+
+/// Extended Dictate payload that also injects `<uncertain_spans>` (low acoustic
+/// confidence spans with `min_prob < 0.65`) when not translating.
+pub fn assemble_dictate_user_message_ex(
+    text: &str,
+    context: Option<&str>,
+    translate: bool,
+    uncertain_spans: &[UncertainSpan],
+) -> String {
     let mut s = String::new();
     if let Some(ctx) = context {
         if !ctx.is_empty() {
@@ -356,6 +377,28 @@ pub fn assemble_dictate_user_message(text: &str, context: Option<&str>, translat
             s.push_str("\n</context>\n\n");
             s.push_str(
                 "Context is reference only. Do not copy it into the output unless the speaker said it.\n\n",
+            );
+        }
+    }
+    if !translate {
+        let low_spans: Vec<&UncertainSpan> = uncertain_spans
+            .iter()
+            .filter(|sp| sp.min_prob < crate::corrections::AI_POLISH_LOW_CONF_THRESHOLD)
+            .filter(|sp| !sp.text.trim().is_empty())
+            .take(8)
+            .collect();
+        if !low_spans.is_empty() {
+            s.push_str("<uncertain_spans>\n");
+            for sp in low_spans {
+                s.push_str(&format!(
+                    "- \"{}\" (confidence: {:.2})\n",
+                    sp.text.trim(),
+                    sp.min_prob
+                ));
+            }
+            s.push_str("</uncertain_spans>\n");
+            s.push_str(
+                "Focus homophone or phonetic error repair on the low-confidence spans above using context and vocabulary; do not rewrite clear words.\n\n",
             );
         }
     }
@@ -570,10 +613,19 @@ pub fn apply_post_llm_terms(
     dictionary: &CustomWordDictionary,
     glossary: &PhoneticGlossary,
 ) -> String {
-    let text = dictionary.apply_replacements(text);
+    apply_post_llm_terms_traced(text, dictionary, glossary).0
+}
+
+/// Same as [`apply_post_llm_terms`], also returning dictionary replacements that fired.
+pub fn apply_post_llm_terms_traced(
+    text: &str,
+    dictionary: &CustomWordDictionary,
+    glossary: &PhoneticGlossary,
+) -> (String, Vec<AppliedReplacement>) {
+    let (text, applied) = dictionary.apply_replacements_traced(text);
     let matcher = PhoneticMatcher::build(glossary, dictionary);
     let text = matcher.correct_with_context(&text, None, None);
-    arabicize_spoken_number_text(&text)
+    (arabicize_spoken_number_text(&text), applied)
 }
 
 /// After local filters: strip a spoken translate cue (program rules).

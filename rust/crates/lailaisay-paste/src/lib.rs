@@ -22,8 +22,8 @@ mod windows;
 
 pub use strategy::{
     ax_value_shows_paste, choose_strategy, escape_applescript, is_ax_flaky_terminal_bundle,
-    is_electron_or_chromium, should_attempt_second_clipboard_paste, PasteStrategy, PasteTarget,
-    PASTE_TCC_HELP, WINDOWS_PASTE_HELP,
+    is_electron_or_chromium, should_attempt_second_clipboard_paste, FocusedFieldSnapshot,
+    PasteStrategy, PasteTarget, PASTE_TCC_HELP, WINDOWS_PASTE_HELP,
 };
 pub use windows_keys::{
     chord_keys, ctrl_v_sequence, shift_insert_sequence, windows_paste_chords, SyntheticKey,
@@ -55,6 +55,19 @@ pub fn copy_text(text: &str) -> Result<()> {
     clipboard
         .set_text(text.to_string())
         .map_err(|e| PasteError::Clipboard(e.to_string()))
+}
+
+/// Read the focused field's full value + bundle ID (non-App-Store macOS AX only).
+/// Returns `None` in App Store sandbox builds or on platforms without AX reading.
+pub fn read_focused_field_snapshot() -> Option<FocusedFieldSnapshot> {
+    #[cfg(all(target_os = "macos", not(feature = "appstore")))]
+    {
+        return macos::read_focused_field_snapshot();
+    }
+    #[cfg(not(all(target_os = "macos", not(feature = "appstore"))))]
+    {
+        None
+    }
 }
 
 /// Read the focused field's selected text (macOS AX). `Ok(None)` if empty / unavailable.
@@ -200,6 +213,7 @@ mod tests {
     fn app_store_build_is_copy_only() {
         let settings = LailaisaySettings::default();
         assert!(read_selected_text().unwrap().is_none());
+        assert!(read_focused_field_snapshot().is_none());
         assert!(capture_frontmost_target().is_none());
         match paste_text_to("lailaisay sandbox", &settings, None) {
             Err(PasteError::CopyOnlyFallback(host)) => assert_eq!(host, APP_STORE_HOST),

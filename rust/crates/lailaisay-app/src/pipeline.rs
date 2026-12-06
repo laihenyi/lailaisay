@@ -4,13 +4,16 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use lailaisay_core::{
-    apply_post_llm_terms, custom_words_path, phonetic_glossary_path, post_process,
-    post_process_with_context, settings_path, whisper_initial_prompt_with_budget,
-    AiEnhancementMode, CustomWordDictionary, LailaisaySettings, OutputStyle, PhoneticGlossary,
-    PostProcessOptions, VocabSelectionContext, POLISH_VOCAB_MAX_TERMS, WHISPER_PROMPT_MAX_TERMS,
+    apply_post_llm_terms_traced, custom_words_path, phonetic_glossary_path, post_process,
+    post_process_traced, settings_path, whisper_initial_prompt_with_budget, AiEnhancementMode,
+    AppliedReplacement, CustomWordDictionary, LailaisaySettings, PhoneticGlossary,
+    PostProcessOptions, UncertainSpan, VocabSelectionContext, WHISPER_PROMPT_MAX_TERMS,
     WHISPER_PROMPT_TOKEN_BUDGET,
 };
-use lailaisay_enhance::{enhance_edit, enhance_with_note_vocab};
+#[cfg(not(feature = "appstore"))]
+use lailaisay_core::{OutputStyle, POLISH_VOCAB_MAX_TERMS};
+#[cfg(not(feature = "appstore"))]
+use lailaisay_enhance::{enhance_edit, enhance_with_hints};
 use lailaisay_paste::PasteTarget;
 use lailaisay_stt::{open_auto, open_backend, BackendKind, Transcriber, Transcript};
 
@@ -29,6 +32,7 @@ pub struct AppContext {
 pub fn apply_distribution_defaults(settings: &mut LailaisaySettings) {
     if lailaisay_paste::is_app_store_build() {
         settings.ai_enhancement_mode = lailaisay_core::AiEnhancementMode::Off;
+        settings.observe_post_paste_corrections = false;
     }
 }
 
@@ -190,6 +194,72 @@ pub struct TextPipelineOutcome {
     /// Polished (or local fallback) body that is pasted / copied.
     pub polished: String,
     pub note: Option<String>,
+    /// Dictionary replacements that fired during this utterance (for hit tracking & revert checks).
+    pub applied_replacements: Vec<AppliedReplacement>,
+}
+
+#[cfg(not(feature = "appstore"))]
+async fn run_dictate_enhancement(
+    local: &str,
+    ctx: &AppContext,
+    app_bundle: Option<&str>,
+    uncertain_spans: &[UncertainSpan],
+) -> lailaisay_enhance::EnhanceOutcome {
+    let vocab = ctx
+        .dictionary
+        .select_polish_vocabulary(app_bundle, None, POLISH_VOCAB_MAX_TERMS);
+    enhance_with_hints(
+        local,
+        &ctx.settings,
+        OutputStyle::General,
+        vocab.as_deref(),
+        uncertain_spans,
+    )
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!("enhancement skipped: {e}");
+        lailaisay_enhance::EnhanceOutcome {
+            text: local.to_string(),
+            note: Some(e.to_string()),
+        }
+    })
+}
+
+#[cfg(feature = "appstore")]
+async fn run_dictate_enhancement(
+    local: &str,
+    _ctx: &AppContext,
+    _app_bundle: Option<&str>,
+    _uncertain_spans: &[UncertainSpan],
+) -> lailaisay_enhance::EnhanceOutcome {
+    let (text, _) = lailaisay_core::apply_spoken_translate_command(local);
+    lailaisay_enhance::EnhanceOutcome { text, note: None }
+}
+
+#[cfg(not(feature = "appstore"))]
+async fn run_edit_enhancement(
+    selected: &str,
+    instruction: &str,
+    settings: &LailaisaySettings,
+) -> lailaisay_enhance::EnhanceOutcome {
+    enhance_edit(selected, instruction, settings)
+        .await
+        .unwrap_or_else(|e| lailaisay_enhance::EnhanceOutcome {
+            text: selected.to_string(),
+            note: Some(e.to_string()),
+        })
+}
+
+#[cfg(feature = "appstore")]
+async fn run_edit_enhancement(
+    selected: &str,
+    _instruction: &str,
+    _settings: &LailaisaySettings,
+) -> lailaisay_enhance::EnhanceOutcome {
+    lailaisay_enhance::EnhanceOutcome {
+        text: selected.to_string(),
+        note: Some("App Store 版不支援選取改寫".into()),
+    }
 }
 
 pub async fn run_text_pipeline(
@@ -203,7 +273,7 @@ pub async fn run_text_pipeline(
         .as_ref()
         .map(|t| t.bundle_id.as_str())
         .filter(|s| !s.is_empty());
-    let local = post_process_with_context(
+    let (local, mut applied_replacements) = post_process_traced(
         &transcript.text,
         PostProcessOptions {
             settings: &ctx.settings,
@@ -217,23 +287,8 @@ pub async fn run_text_pipeline(
     let local_ms = t_local.elapsed().as_millis();
 
     let t_enhance = std::time::Instant::now();
-    let vocab = ctx
-        .dictionary
-        .select_polish_vocabulary(app_bundle, None, POLISH_VOCAB_MAX_TERMS);
-    let outcome = enhance_with_note_vocab(
-        &local,
-        &ctx.settings,
-        OutputStyle::General,
-        vocab.as_deref(),
-    )
-    .await
-    .unwrap_or_else(|e| {
-        tracing::warn!("enhancement skipped: {e}");
-        lailaisay_enhance::EnhanceOutcome {
-            text: local.clone(),
-            note: Some(e.to_string()),
-        }
-    });
+    let uncertain_spans = transcript.uncertain_spans();
+    let outcome = run_dictate_enhancement(&local, ctx, app_bundle, &uncertain_spans).await;
     if let Some(note) = &outcome.note {
         tracing::warn!("{note}");
     }
@@ -242,7 +297,16 @@ pub async fn run_text_pipeline(
 
     // Post-LLM local term correction (dictionary + glossary), then numeral norms.
     // Proper nouns the model rewrote are restored; 國字 numerals become Arabic.
-    let polished = apply_post_llm_terms(&outcome.text, &ctx.dictionary, &ctx.glossary);
+    let (polished, post_applied) =
+        apply_post_llm_terms_traced(&outcome.text, &ctx.dictionary, &ctx.glossary);
+    for ar in post_applied {
+        if !applied_replacements
+            .iter()
+            .any(|existing| existing.entry_id == ar.entry_id)
+        {
+            applied_replacements.push(ar);
+        }
+    }
     let mut note = outcome.note;
     if polished.trim().is_empty() {
         let lang = lailaisay_core::whisper_decode_language(&ctx.settings);
@@ -308,6 +372,7 @@ pub async fn run_text_pipeline(
         local,
         polished,
         note,
+        applied_replacements,
     })
 }
 
@@ -343,12 +408,7 @@ pub async fn run_edit_pipeline(
     if instruction.trim().is_empty() {
         return Ok((String::new(), Some("no speech".into())));
     }
-    let outcome = enhance_edit(selected, &instruction, &ctx.settings)
-        .await
-        .unwrap_or_else(|e| lailaisay_enhance::EnhanceOutcome {
-            text: selected.to_string(),
-            note: Some(e.to_string()),
-        });
+    let outcome = run_edit_enhancement(selected, &instruction, &ctx.settings).await;
     match lailaisay_paste::replace_selected_text_to(
         &outcome.text,
         &ctx.settings,
@@ -371,6 +431,21 @@ mod tests {
         assert!(wav.ends_with("sample.wav"), "{}", wav.display());
         let side = wav.with_file_name("sample.transcript.txt");
         assert!(side.exists(), "dummy sidecar missing: {}", side.display());
+    }
+
+    #[test]
+    fn distribution_defaults_gate_appstore_features() {
+        let mut s = LailaisaySettings::default();
+        s.ai_enhancement_mode = AiEnhancementMode::Smart;
+        s.observe_post_paste_corrections = true;
+        apply_distribution_defaults(&mut s);
+        if lailaisay_paste::is_app_store_build() {
+            assert_eq!(s.ai_enhancement_mode, AiEnhancementMode::Off);
+            assert!(!s.observe_post_paste_corrections);
+        } else {
+            assert_eq!(s.ai_enhancement_mode, AiEnhancementMode::Smart);
+            assert!(s.observe_post_paste_corrections);
+        }
     }
 
     fn test_ctx() -> AppContext {

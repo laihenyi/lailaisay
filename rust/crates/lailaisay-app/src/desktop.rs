@@ -12,6 +12,8 @@ use crate::shared::{set_shared_status, SharedState, Work};
 
 /// Tray → Settings (Traditional Chinese, same tone as the Settings form).
 pub const TRAY_SETTINGS_LABEL: &str = "開啟設定";
+/// Tray → Quick-Fix last utterance (opens Settings → 自訂辭典).
+pub const TRAY_QUICK_FIX_LABEL: &str = "修正上一句並學習…";
 /// Tray → Quit.
 pub const TRAY_QUIT_LABEL: &str = "結束 lailaisay";
 /// Disabled status row prefix.
@@ -166,7 +168,8 @@ mod native {
     use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
     use super::{
-        status_icon_rgba, tray_edit_label, TRAY_QUIT_LABEL, TRAY_SETTINGS_LABEL, TRAY_STATUS_PREFIX,
+        status_icon_rgba, tray_edit_label, TRAY_QUICK_FIX_LABEL, TRAY_QUIT_LABEL,
+        TRAY_SETTINGS_LABEL, TRAY_STATUS_PREFIX,
     };
     use crate::settings_ui::TrayGlyph;
 
@@ -181,7 +184,7 @@ mod native {
             .unwrap_or_else(|_| Icon::from_rgba(vec![r, g, b, 255], 1, 1).expect("1x1 icon"))
     }
 
-    pub fn build_tray() -> Result<(TrayIcon, MenuItem, MenuId, MenuId, MenuId)> {
+    pub fn build_tray() -> Result<(TrayIcon, MenuItem, MenuId, MenuId, MenuId, MenuId)> {
         let menu = Menu::new();
         let status_item = MenuItem::with_id(
             "status",
@@ -190,14 +193,17 @@ mod native {
             None,
         );
         let settings_item = MenuItem::with_id("settings", TRAY_SETTINGS_LABEL, true, None);
+        let quick_fix_item = MenuItem::with_id("quick_fix", TRAY_QUICK_FIX_LABEL, true, None);
         let edit_item = MenuItem::with_id("speak_to_edit", tray_edit_label(), true, None);
         let quit_item = MenuItem::with_id("quit", TRAY_QUIT_LABEL, true, None);
         let settings_id = settings_item.id().clone();
+        let quick_fix_id = quick_fix_item.id().clone();
         let edit_id = edit_item.id().clone();
         let quit_id = quit_item.id().clone();
         menu.append(&status_item)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&settings_item)?;
+        menu.append(&quick_fix_item)?;
         if crate::settings_ui::speak_to_edit_supported() {
             menu.append(&edit_item)?;
         }
@@ -207,7 +213,7 @@ mod native {
             .with_tooltip("lailaisay")
             .with_icon(status_icon(TrayGlyph::Idle))
             .build()?;
-        Ok((tray, status_item, settings_id, edit_id, quit_id))
+        Ok((tray, status_item, settings_id, quick_fix_id, edit_id, quit_id))
     }
 }
 

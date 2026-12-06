@@ -195,10 +195,17 @@ pub struct LailaisaySettings {
     /// Maximum WAV clips kept in the personal corpus ring (default 500).
     #[serde(default = "default_corpus_max_clips")]
     pub personal_corpus_max_clips: u32,
+    /// Non-App-Store macOS only: observe post-paste AX edits for 12s to learn corrections.
+    #[serde(default = "default_true_setting")]
+    pub observe_post_paste_corrections: bool,
 }
 
 fn default_corpus_max_clips() -> u32 {
     500
+}
+
+fn default_true_setting() -> bool {
+    true
 }
 
 impl Default for LailaisaySettings {
@@ -250,6 +257,7 @@ impl Default for LailaisaySettings {
             enable_structured_output: false,
             save_personal_corpus: false,
             personal_corpus_max_clips: default_corpus_max_clips(),
+            observe_post_paste_corrections: true,
         }
     }
 }

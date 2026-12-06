@@ -7,11 +7,11 @@
 use std::time::Duration;
 
 use lailaisay_core::{
-    apply_spoken_translate_command, assemble_dictate_user_message, build_ask_prompt,
+    apply_spoken_translate_command, assemble_dictate_user_message_ex, build_ask_prompt,
     build_edit_prompt, build_enhancement_prompt_ex, contains_chinese, detect_language,
     is_chinese_character, llm_rejected_as_translation, should_skip_llm, should_translate_output,
     AiEnhancementMode, AiPolishStyle, AiProviderType, EnhancementPromptOptions, LailaisaySettings,
-    OutputStyle,
+    OutputStyle, UncertainSpan,
 };
 use serde::Deserialize;
 use thiserror::Error;
@@ -67,11 +67,12 @@ pub struct EnhancementRequest {
     pub max_tokens: u32,
     pub context: Option<String>,
     pub translate: bool,
+    pub uncertain_spans: Vec<UncertainSpan>,
 }
 
 impl EnhancementRequest {
     pub fn from_settings(text: String, settings: &LailaisaySettings, style: OutputStyle) -> Self {
-        Self::from_settings_vocab(text, settings, style, None)
+        Self::from_settings_with_hints(text, settings, style, None, &[])
     }
 
     pub fn from_settings_vocab(
@@ -79,6 +80,16 @@ impl EnhancementRequest {
         settings: &LailaisaySettings,
         style: OutputStyle,
         vocabulary: Option<&str>,
+    ) -> Self {
+        Self::from_settings_with_hints(text, settings, style, vocabulary, &[])
+    }
+
+    pub fn from_settings_with_hints(
+        text: String,
+        settings: &LailaisaySettings,
+        style: OutputStyle,
+        vocabulary: Option<&str>,
+        uncertain_spans: &[UncertainSpan],
     ) -> Self {
         let (text, spoken_lang) = apply_spoken_translate_command(&text);
         let output_language = spoken_lang
@@ -139,6 +150,7 @@ impl EnhancementRequest {
             },
             context: None,
             translate,
+            uncertain_spans: uncertain_spans.to_vec(),
         }
     }
 }
@@ -175,6 +187,17 @@ pub async fn enhance_with_note_vocab(
     style: OutputStyle,
     vocabulary: Option<&str>,
 ) -> Result<EnhanceOutcome> {
+    enhance_with_hints(text, settings, style, vocabulary, &[]).await
+}
+
+/// Enhance with Top-K vocabulary and low-confidence STT `uncertain_spans` hints.
+pub async fn enhance_with_hints(
+    text: &str,
+    settings: &LailaisaySettings,
+    style: OutputStyle,
+    vocabulary: Option<&str>,
+    uncertain_spans: &[UncertainSpan],
+) -> Result<EnhanceOutcome> {
     let (text, spoken_lang) = apply_spoken_translate_command(text);
     let mut settings = settings.clone();
     if let Some(lang) = spoken_lang {
@@ -191,7 +214,13 @@ pub async fn enhance_with_note_vocab(
             note: Some("Ollama unavailable — local filters only".into()),
         });
     }
-    let req = EnhancementRequest::from_settings_vocab(text.clone(), settings, style, vocabulary);
+    let req = EnhancementRequest::from_settings_with_hints(
+        text.clone(),
+        settings,
+        style,
+        vocabulary,
+        uncertain_spans,
+    );
     match enhance(&req).await {
         Ok(out) if !req.translate && llm_rejected_as_translation(&req.text, &out) => {
             eprintln!(
@@ -377,10 +406,11 @@ fn ollama_generate_body(req: &EnhancementRequest) -> serde_json::Value {
     // 借鑑第三方設計模式，非官方 Typeless system prompt。
     let mut full_prompt = req.prompt.clone();
     full_prompt.push_str("\n\n");
-    full_prompt.push_str(&assemble_dictate_user_message(
+    full_prompt.push_str(&assemble_dictate_user_message_ex(
         &req.text,
         req.context.as_deref(),
         req.translate,
+        &req.uncertain_spans,
     ));
 
     let system = if req.translate {
@@ -464,7 +494,12 @@ async fn enhance_groq(req: &EnhancementRequest) -> Result<String> {
     }
 
     // 借鑑第三方設計模式，非官方 Typeless system prompt。
-    let user = assemble_dictate_user_message(&req.text, req.context.as_deref(), req.translate);
+    let user = assemble_dictate_user_message_ex(
+        &req.text,
+        req.context.as_deref(),
+        req.translate,
+        &req.uncertain_spans,
+    );
 
     let body = serde_json::json!({
         "model": req.model,
@@ -650,7 +685,12 @@ pub fn gemini_generate_body(
     req: &EnhancementRequest,
     thinking_budget: Option<i32>,
 ) -> serde_json::Value {
-    let user = assemble_dictate_user_message(&req.text, req.context.as_deref(), req.translate);
+    let user = assemble_dictate_user_message_ex(
+        &req.text,
+        req.context.as_deref(),
+        req.translate,
+        &req.uncertain_spans,
+    );
     let mut generation_config = serde_json::json!({
         "temperature": req.temperature.clamp(0.1, 1.0),
         "maxOutputTokens": gemini_max_output_tokens(req.max_tokens),
@@ -1195,6 +1235,7 @@ Need interpret. Let's think of possible original speech: \
             max_tokens: 1500,
             context: None,
             translate: false,
+            uncertain_spans: Vec::new(),
         };
         let raw = "We need answer only cleaned transcript body. Need process input Chinese. \
 Let's think about the filler 額不是是 forever.";
@@ -1262,6 +1303,7 @@ Let's think about the filler 額不是是 forever.";
             max_tokens: 1500,
             context: None,
             translate: false,
+            uncertain_spans: Vec::new(),
         };
         let body = ollama_generate_body(&req);
         assert!(body.get("temperature").is_none(), "{body}");
@@ -1360,6 +1402,7 @@ Let's think about the filler 額不是是 forever.";
             max_tokens: 1500,
             context: None,
             translate: false,
+            uncertain_spans: Vec::new(),
         };
         assert_eq!(enhanced_text_or_fallback("", &req), source);
     }
@@ -1411,6 +1454,7 @@ Let's think about the filler 額不是是 forever.";
             max_tokens: 1500,
             context: None,
             translate: false,
+            uncertain_spans: Vec::new(),
         };
         let body = gemini_generate_body(&req, Some(GEMINI_POLISH_THINKING_BUDGET));
         assert_eq!(
@@ -1622,6 +1666,7 @@ Let's think about the filler 額不是是 forever.";
             max_tokens: 1500,
             context: None,
             translate: false,
+            uncertain_spans: Vec::new(),
         };
         let body = ollama_generate_body(&req);
         let prompt = body["prompt"].as_str().unwrap();
@@ -1644,6 +1689,7 @@ Let's think about the filler 額不是是 forever.";
             max_tokens: 1500,
             context: None,
             translate: false,
+            uncertain_spans: Vec::new(),
         };
         let err = enhance(&req).await.unwrap_err();
         let msg = err.to_string();
@@ -1682,5 +1728,43 @@ Let's think about the filler 額不是是 forever.";
         .await
         .unwrap();
         assert_eq!(out.text, "一段足夠長的測試文字給Smart用");
+    }
+
+    #[test]
+    fn uncertain_spans_injected_in_dictate_and_omitted_in_translate() {
+        let mut settings = LailaisaySettings::default();
+        settings.output_language = Some("zh-TW".into());
+        let spans = vec![
+            UncertainSpan {
+                text: "登塔學校".into(),
+                char_start: 0,
+                char_end: 4,
+                min_prob: 0.42,
+            },
+            UncertainSpan {
+                text: "清楚的詞".into(),
+                char_start: 5,
+                char_end: 9,
+                min_prob: 0.85,
+            },
+        ];
+        let req = EnhancementRequest::from_settings_with_hints(
+            "登塔學校很清楚的詞".into(),
+            &settings,
+            OutputStyle::General,
+            Some("- \"燈塔學校\""),
+            &spans,
+        );
+        let ollama = ollama_generate_body(&req);
+        let prompt = ollama["prompt"].as_str().unwrap();
+        assert!(prompt.contains("<uncertain_spans>"), "{prompt}");
+        assert!(prompt.contains("登塔學校"), "{prompt}");
+        assert!(!prompt.contains("清楚的詞\" (confidence"), "{prompt}");
+
+        let mut tr = req.clone();
+        tr.translate = true;
+        let gem = gemini_generate_body(&tr, Some(GEMINI_POLISH_THINKING_BUDGET));
+        let gem_user = gem["contents"][0]["parts"][0]["text"].as_str().unwrap();
+        assert!(!gem_user.contains("<uncertain_spans>"), "{gem_user}");
     }
 }

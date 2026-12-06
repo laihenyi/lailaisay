@@ -10,7 +10,8 @@ use std::time::Duration;
 use lailaisay_core::LailaisaySettings;
 
 use crate::strategy::{
-    ax_value_shows_paste, cmd_v_script, frontmost_bundle_script, is_vscode, menu_paste_script, plan_attempts, should_attempt_second_clipboard_paste, type_text_script,
+    ax_value_shows_paste, cmd_v_script, frontmost_bundle_script, is_vscode, menu_paste_script,
+    plan_attempts, should_attempt_second_clipboard_paste, type_text_script, FocusedFieldSnapshot,
     PasteStrategy, PasteTarget,
 };
 use crate::{copy_text, PasteError, Result};
@@ -187,6 +188,20 @@ fn remember_menu_paste_blocked(bundle: &str) {
             v.push(bundle.to_string());
         }
     }
+}
+
+pub fn read_focused_field_snapshot() -> Option<FocusedFieldSnapshot> {
+    let bundle_id = frontmost_bundle_id()?;
+    if bundle_id.is_empty() {
+        return None;
+    }
+    let snap = snapshot_focused_field();
+    let value = snap.value?;
+    Some(FocusedFieldSnapshot {
+        bundle_id,
+        ax_role: snap.role,
+        value,
+    })
 }
 
 pub fn capture_frontmost_target() -> Option<PasteTarget> {

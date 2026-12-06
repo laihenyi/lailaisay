@@ -23,11 +23,64 @@ const MEANINGFUL_HOMOPHONES: &[&[char]] = &[
     &['即', '既'],
 ];
 
+/// Common colloquial <-> formal style rewrites that AI polish frequently performs.
+/// Never learn these as ASR mishearings in either direction.
+const STYLE_REWRITE_PAIRS: &[(&str, &str)] = &[
+    ("是不是", "是否"),
+    ("因為", "由於"),
+    ("但是", "然而"),
+    ("所以", "因此"),
+    ("可以", "能夠"),
+    ("沒有", "無"),
+    ("非常", "十分"),
+    ("然後", "接著"),
+    ("就是", "即"),
+    ("看一下", "檢視"),
+    ("測試一下", "測試"),
+];
+
+const CHINESE_NUMERALS: &[char] = &[
+    '零', '〇', '一', '二', '兩', '三', '四', '五', '六', '七', '八', '九', '十', '百', '千',
+    '萬', '億', '壹', '貳', '參', '肆', '伍', '陸', '柒', '捌', '玖', '拾',
+];
+
+fn is_style_rewrite_pair(old: &str, new: &str) -> bool {
+    STYLE_REWRITE_PAIRS
+        .iter()
+        .any(|&(a, b)| (old == a && new == b) || (old == b && new == a))
+}
+
+fn is_calendar_or_numeral_swap(old: &str, new: &str) -> bool {
+    let a: Vec<char> = old.chars().collect();
+    let b: Vec<char> = new.chars().collect();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff_count = 0usize;
+    let mut all_numeral_or_day = true;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        if x == y {
+            continue;
+        }
+        diff_count += 1;
+        let x_num = CHINESE_NUMERALS.contains(&x) || matches!(x, '日' | '天' | '末');
+        let y_num = CHINESE_NUMERALS.contains(&y) || matches!(y, '日' | '天' | '末');
+        if !(x_num && y_num) {
+            all_numeral_or_day = false;
+            break;
+        }
+    }
+    diff_count > 0 && all_numeral_or_day
+}
+
 /// True when `old` → `new` looks like a speech-recognition mishearing.
 pub fn is_likely_mishearing(old: &str, new: &str) -> bool {
     let old = old.trim();
     let new = new.trim();
     if old.is_empty() || new.is_empty() || old == new {
+        return false;
+    }
+    if is_style_rewrite_pair(old, new) || is_calendar_or_numeral_swap(old, new) {
         return false;
     }
     if digits_key(old) != digits_key(new) {
@@ -186,5 +239,13 @@ mod tests {
         assert!(!is_likely_mishearing("same", "same"));
         assert!(!is_likely_mishearing("", "當責"));
         assert!(!is_likely_mishearing("馬路", "慢路"));
+        assert!(!is_likely_mishearing("因為", "由於"));
+        assert!(!is_likely_mishearing("但是", "然而"));
+        assert!(!is_likely_mishearing("所以", "因此"));
+        assert!(!is_likely_mishearing("看一下", "檢視"));
+        assert!(!is_likely_mishearing("測試一下", "測試"));
+        assert!(!is_likely_mishearing("禮拜四", "禮拜五"));
+        assert!(!is_likely_mishearing("三月", "四月"));
+        assert!(!is_likely_mishearing("十個", "四個"));
     }
 }

@@ -211,6 +211,15 @@ pub struct DictionaryMergeStats {
     pub updated: usize,
 }
 
+/// Trace of a replacement rule that actually modified text during a pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedReplacement {
+    pub entry_id: Uuid,
+    pub original: String,
+    pub replacement: String,
+    pub source: EntrySource,
+}
+
 impl CustomWordDictionary {
     pub fn load_path(path: &Path) -> Result<Self, LailaisayError> {
         let data = std::fs::read(path)?;
@@ -518,6 +527,36 @@ impl CustomWordDictionary {
         self.entries.len() != before
     }
 
+    pub fn disable_entry(&mut self, id: Uuid) -> bool {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
+            if entry.is_enabled {
+                entry.is_enabled = false;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Disable any `EntrySource::Learned` entries matching `(original -> replacement)`
+    /// or a learned `Prompt` for `replacement`.
+    pub fn disable_learned_pair(&mut self, original: &str, replacement: &str) -> usize {
+        let mut disabled = 0usize;
+        for entry in &mut self.entries {
+            if entry.source != EntrySource::Learned || !entry.is_enabled {
+                continue;
+            }
+            let matches_repl = entry.is_replacement_entry()
+                && entry.original == original
+                && entry.replacement == replacement;
+            let matches_prompt = entry.is_prompt_entry() && entry.original == replacement;
+            if matches_repl || matches_prompt {
+                entry.is_enabled = false;
+                disabled += 1;
+            }
+        }
+        disabled
+    }
+
     pub fn save_path(&self, path: &Path) -> Result<(), LailaisayError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -535,31 +574,46 @@ impl CustomWordDictionary {
     /// originals also refuse to match inside a longer alphanumeric token
     /// (`123` must not rewrite `B12345`). CJK originals keep substring match.
     pub fn apply_replacements(&self, text: &str) -> String {
+        self.apply_replacements_traced(text).0
+    }
+
+    /// Same as [`Self::apply_replacements`], also returning each rule that fired.
+    pub fn apply_replacements_traced(&self, text: &str) -> (String, Vec<AppliedReplacement>) {
         if !self.is_enabled || self.entries.is_empty() || text.is_empty() {
-            return text.to_string();
+            return (text.to_string(), Vec::new());
         }
         let mut entries = self.enabled_replacement_entries();
         entries.retain(|e| !is_unsafe_digit_list_to_punctuation(&e.original, &e.replacement));
         entries.sort_by(|a, b| b.original.chars().count().cmp(&a.original.chars().count()));
 
         let mut result = text.to_string();
+        let mut applied = Vec::new();
         for entry in entries {
-            if is_ascii_digit_original(&entry.original) {
-                result = replace_ascii_digit_original(&result, &entry.original, &entry.replacement);
+            let next = if is_ascii_digit_original(&entry.original) {
+                replace_ascii_digit_original(&result, &entry.original, &entry.replacement)
             } else if entry.match_whole_word {
-                result = apply_whole_word(
+                apply_whole_word(
                     &result,
                     &entry.original,
                     &entry.replacement,
                     entry.case_sensitive,
-                );
+                )
             } else if entry.case_sensitive {
-                result = result.replace(&entry.original, &entry.replacement);
+                result.replace(&entry.original, &entry.replacement)
             } else {
-                result = replace_ignore_ascii_case(&result, &entry.original, &entry.replacement);
+                replace_ignore_ascii_case(&result, &entry.original, &entry.replacement)
+            };
+            if next != result {
+                applied.push(AppliedReplacement {
+                    entry_id: entry.id,
+                    original: entry.original.clone(),
+                    replacement: entry.replacement.clone(),
+                    source: entry.source,
+                });
+                result = next;
             }
         }
-        result
+        (result, applied)
     }
 
     pub fn import_csv(csv: &str) -> Vec<CustomWordEntry> {

@@ -2,6 +2,14 @@
 
 use std::fmt;
 
+/// Snapshot of the focused text field for non-sandbox post-paste correction observation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FocusedFieldSnapshot {
+    pub bundle_id: String,
+    pub ax_role: Option<String>,
+    pub value: String,
+}
+
 /// App that should receive the paste (captured at hotkey-down, not at paste time).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PasteTarget {
