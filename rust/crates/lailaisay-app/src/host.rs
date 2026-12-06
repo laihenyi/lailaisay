@@ -13,7 +13,7 @@ use lailaisay_core::settings_path;
 #[allow(dead_code)] // used from end_recording (live tap on macOS / Windows)
 use crate::desktop::stop_and_dispatch;
 use crate::desktop::{should_convert_minimize_to_hide, should_hide_to_tray};
-use crate::mic_start::delayed_start_still_wanted;
+use crate::mic_start::{delayed_start_still_wanted, tail_stop_still_valid, TAIL_HANGOVER_MS};
 #[cfg(feature = "mic")]
 use crate::mic_start::start_live_recorder_on_this_thread;
 use crate::models::download_catalog_model_with;
@@ -58,6 +58,7 @@ use tray_icon::TrayIcon;
 #[allow(dead_code)] // constructed from the macOS / Windows tap path
 enum Fire {
     DelayedStart,
+    TailStop(u64),
 }
 
 enum DownloadMsg {
@@ -175,6 +176,8 @@ struct LailaisayHost {
     fire_tx: mpsc::Sender<Fire>,
     fire_rx: mpsc::Receiver<Fire>,
     rec_started_at: Option<Instant>,
+    tail_seq: u64,
+    tail_pending: Option<Option<String>>,
     download_tx: mpsc::Sender<DownloadMsg>,
     download_rx: mpsc::Receiver<DownloadMsg>,
     #[cfg(feature = "mic")]
@@ -238,6 +241,8 @@ impl LailaisayHost {
             fire_tx,
             fire_rx,
             rec_started_at: None,
+            tail_seq: 0,
+            tail_pending: None,
             download_tx,
             download_rx,
             opts,
@@ -807,14 +812,47 @@ impl LailaisayHost {
                 self.apply_session_action(action);
             }
         }
-        while let Ok(Fire::DelayedStart) = self.fire_rx.try_recv() {
-            if !delayed_start_still_wanted(self.cancel_start.load(Ordering::SeqCst)) {
-                continue;
+        while let Ok(fire_msg) = self.fire_rx.try_recv() {
+            match fire_msg {
+                Fire::DelayedStart => {
+                    if !delayed_start_still_wanted(self.cancel_start.load(Ordering::SeqCst)) {
+                        continue;
+                    }
+                    self.session.recording = true;
+                    self.session.pending_start = false;
+                    if self.rec_started_at.is_none() {
+                        self.rec_started_at = Some(Instant::now());
+                    }
+                    #[cfg(feature = "mic")]
+                    if self.live.is_none() {
+                        self.begin_recording();
+                    }
+                    #[cfg(not(feature = "mic"))]
+                    self.begin_recording();
+                }
+                Fire::TailStop(seq) => {
+                    if tail_stop_still_valid(seq, self.tail_seq) {
+                        self.flush_pending_tail();
+                        self.sync_status_feedback();
+                    }
+                }
             }
-            self.session.recording = true;
-            self.session.pending_start = false;
-            self.rec_started_at = Some(Instant::now());
-            self.begin_recording();
+        }
+    }
+
+    #[allow(dead_code)] // hotkey path on macOS / Windows
+    fn flush_pending_tail(&mut self) {
+        if let Some(edit_sel) = self.tail_pending.take() {
+            self.tail_seq = self.tail_seq.wrapping_add(1);
+            stop_and_dispatch(
+                &self.work_tx,
+                &self.shared,
+                &mut self.rec_started_at,
+                0.0,
+                edit_sel,
+                #[cfg(feature = "mic")]
+                &mut self.live,
+            );
         }
     }
 
@@ -822,9 +860,10 @@ impl LailaisayHost {
     fn apply_session_action(&mut self, action: SessionAction) {
         match action {
             SessionAction::ArmDelayedStart => {
+                self.flush_pending_tail();
                 self.pending_is_edit = self.session.recording_edit;
-                // Tray/status Active on key-down. The 0.2s timer still gates
-                // begin_recording so a double-tap can cancel.
+                // Open capture immediately on key-down so the first 200ms syllable
+                // is never lost; CancelDelayedStart discards it if double-tap cancels.
                 self.show_hold_feedback();
                 if self.pending_is_edit && !self.capture_edit_selection() {
                     self.session.recording = false;
@@ -834,6 +873,8 @@ impl LailaisayHost {
                     return;
                 }
                 self.capture_paste_target();
+                self.rec_started_at = Some(Instant::now());
+                self.begin_recording();
                 self.cancel_start.store(false, Ordering::SeqCst);
                 let cancel = self.cancel_start.clone();
                 let fire = self.fire_tx.clone();
@@ -846,10 +887,18 @@ impl LailaisayHost {
             }
             SessionAction::CancelDelayedStart => {
                 self.cancel_start.store(true, Ordering::SeqCst);
+                self.tail_seq = self.tail_seq.wrapping_add(1);
+                self.tail_pending = None;
+                self.rec_started_at = None;
+                #[cfg(feature = "mic")]
+                if let Some(r) = self.live.take() {
+                    r.cancel();
+                }
                 set_shared_status(&self.shared, "idle");
                 self.sync_status_feedback();
             }
             SessionAction::StartNow => {
+                self.flush_pending_tail();
                 self.pending_is_edit = self.session.recording_edit;
                 self.show_hold_feedback();
                 if self.pending_is_edit && !self.capture_edit_selection() {
@@ -861,6 +910,11 @@ impl LailaisayHost {
                 self.capture_paste_target();
                 self.cancel_start.store(true, Ordering::SeqCst);
                 self.rec_started_at = Some(Instant::now());
+                #[cfg(feature = "mic")]
+                if self.live.is_none() {
+                    self.begin_recording();
+                }
+                #[cfg(not(feature = "mic"))]
                 self.begin_recording();
             }
             SessionAction::Stop => {
@@ -875,10 +929,12 @@ impl LailaisayHost {
             }
             SessionAction::Cancel => {
                 self.cancel_start.store(true, Ordering::SeqCst);
+                self.tail_seq = self.tail_seq.wrapping_add(1);
+                self.tail_pending = None;
                 self.rec_started_at = None;
                 #[cfg(feature = "mic")]
-                {
-                    let _ = self.live.take().map(|r| r.stop());
+                if let Some(r) = self.live.take() {
+                    r.cancel();
                 }
                 set_shared_status(&self.shared, "idle");
                 self.sync_status_feedback();
@@ -996,15 +1052,29 @@ impl LailaisayHost {
             None
         };
         self.pending_is_edit = false;
-        stop_and_dispatch(
-            &self.work_tx,
-            &self.shared,
-            &mut self.rec_started_at,
-            minimum,
-            edit_sel,
+        let elapsed = self
+            .rec_started_at
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or(0.0);
+        if elapsed > 0.0 && elapsed < minimum {
+            tracing::info!("discarded hold shorter than minimum_key_time ({elapsed:.2}s)");
+            self.rec_started_at = None;
             #[cfg(feature = "mic")]
-            &mut self.live,
-        );
+            if let Some(r) = self.live.take() {
+                r.cancel();
+            }
+            set_shared_status(&self.shared, "idle");
+            return;
+        }
+        set_shared_status(&self.shared, "transcribing");
+        self.tail_seq = self.tail_seq.wrapping_add(1);
+        let seq = self.tail_seq;
+        self.tail_pending = Some(edit_sel);
+        let fire = self.fire_tx.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(TAIL_HANGOVER_MS));
+            let _ = fire.send(Fire::TailStop(seq));
+        });
     }
 
     #[cfg(target_os = "macos")]

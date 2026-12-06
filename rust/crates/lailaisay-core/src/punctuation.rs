@@ -1,13 +1,30 @@
 use crate::chinese::is_chinese_character;
 use crate::tokens::{clean_whisper_tokens, is_spoken_number_text, is_timestamp_junk_segment};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
+
+/// Token/span probability below this marks an uncertain region for downstream
+/// phonetic matching and AI-polish hints.
+pub const UNCERTAIN_PROB_THRESHOLD: f32 = 0.68;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UncertainSpan {
+    pub text: String,
+    pub char_start: usize,
+    pub char_end: usize,
+    pub min_prob: f32,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TranscriptionSegment {
     pub text: String,
     pub start: f64,
     pub end: f64,
+    pub mean_prob: Option<f32>,
+    pub min_prob: Option<f32>,
+    pub uncertain_spans: Vec<UncertainSpan>,
 }
 
 impl TranscriptionSegment {
@@ -16,7 +33,22 @@ impl TranscriptionSegment {
             text: text.into(),
             start,
             end,
+            mean_prob: None,
+            min_prob: None,
+            uncertain_spans: Vec::new(),
         }
+    }
+
+    pub fn with_confidence(
+        mut self,
+        mean_prob: Option<f32>,
+        min_prob: Option<f32>,
+        uncertain_spans: Vec<UncertainSpan>,
+    ) -> Self {
+        self.mean_prob = mean_prob;
+        self.min_prob = min_prob;
+        self.uncertain_spans = uncertain_spans;
+        self
     }
 }
 
@@ -106,15 +138,52 @@ const TEMPORAL_MARKERS: &[&str] = &["目前", "現在", "後來", "剛才", "最
 
 const DISCOURSE_MARKERS: &[&str] = &["其實", "事實上", "總之", "簡單來說"];
 
-/// Drop timestamp-only segments; keep neighbor t0/t1 so pause gaps stay valid.
+/// Drop timestamp-only segments; keep neighbor t0/t1 and confidence metadata
+/// so pause gaps and low-confidence spans stay valid.
 pub fn sanitize_transcription_segments(
     segments: &[TranscriptionSegment],
 ) -> Vec<TranscriptionSegment> {
     segments
         .iter()
         .filter(|s| !is_timestamp_junk_segment(&s.text))
-        .map(|s| TranscriptionSegment::new(clean_whisper_tokens(&s.text), s.start, s.end))
-        .filter(|s| !s.text.is_empty())
+        .filter_map(|s| {
+            let cleaned = clean_whisper_tokens(&s.text);
+            if cleaned.is_empty() {
+                return None;
+            }
+            let cleaned_chars: Vec<char> = cleaned.chars().collect();
+            let mut spans = Vec::new();
+            let mut cursor = 0usize;
+            for sp in &s.uncertain_spans {
+                let sp_clean = clean_whisper_tokens(&sp.text);
+                if sp_clean.is_empty() {
+                    continue;
+                }
+                let sp_chars: Vec<char> = sp_clean.chars().collect();
+                let target_len = sp_chars.len();
+                let mut found = None;
+                for pos in cursor..=cleaned_chars.len().saturating_sub(target_len) {
+                    if target_len > 0 && cleaned_chars[pos..pos + target_len] == sp_chars[..] {
+                        found = Some((pos, pos + target_len));
+                        break;
+                    }
+                }
+                if let Some((start, end)) = found {
+                    cursor = end;
+                    spans.push(UncertainSpan {
+                        text: sp_clean,
+                        char_start: start,
+                        char_end: end,
+                        min_prob: sp.min_prob,
+                    });
+                }
+            }
+            Some(TranscriptionSegment::new(cleaned, s.start, s.end).with_confidence(
+                s.mean_prob,
+                s.min_prob,
+                spans,
+            ))
+        })
         .collect()
 }
 
@@ -800,5 +869,36 @@ mod tests {
     fn collapse_repeated_periods_after_strip() {
         assert_eq!(collapse_repeated_punctuation("去台南。。"), "去台南。");
         assert_eq!(collapse_repeated_punctuation("你好，，世界"), "你好，世界");
+    }
+
+    #[test]
+    fn sanitize_segments_preserves_confidence_and_reanchors_spans() {
+        let seg = TranscriptionSegment::new("<|zh|>強調當則文化<|1.00|>", 0.0, 1.5).with_confidence(
+            Some(0.84),
+            Some(0.42),
+            vec![
+                UncertainSpan {
+                    text: "<|zh|>".into(),
+                    char_start: 0,
+                    char_end: 6,
+                    min_prob: 0.2,
+                },
+                UncertainSpan {
+                    text: "當則".into(),
+                    char_start: 8,
+                    char_end: 10,
+                    min_prob: 0.42,
+                },
+            ],
+        );
+        let out = sanitize_transcription_segments(&[seg]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].text, "強調當則文化");
+        assert_eq!(out[0].mean_prob, Some(0.84));
+        assert_eq!(out[0].min_prob, Some(0.42));
+        assert_eq!(out[0].uncertain_spans.len(), 1);
+        assert_eq!(out[0].uncertain_spans[0].text, "當則");
+        assert_eq!(out[0].uncertain_spans[0].char_start, 2);
+        assert_eq!(out[0].uncertain_spans[0].char_end, 4);
     }
 }

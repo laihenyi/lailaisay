@@ -124,7 +124,9 @@ pub fn stop_and_dispatch(
         tracing::info!("discarded hold shorter than minimum_key_time ({elapsed:.2}s)");
         #[cfg(feature = "mic")]
         {
-            let _ = live.take().map(|r| r.stop());
+            if let Some(r) = live.take() {
+                r.cancel();
+            }
         }
         set_shared_status(shared, "idle");
         return;

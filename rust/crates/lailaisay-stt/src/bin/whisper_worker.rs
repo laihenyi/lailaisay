@@ -55,10 +55,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     emit(Reply::Ready { device })?;
     for line in rx {
         let request: Request = serde_json::from_str(&line?)?;
-        let reply = match stt.transcribe_pcm16k(
+        let reply = match stt.transcribe_pcm16k_with(
             &request.samples,
-            request.language.as_deref(),
-            request.prompt.as_deref(),
+            &lailaisay_stt::TranscribeOptions {
+                language: request.language.as_deref(),
+                initial_prompt: request.prompt.as_deref(),
+                vocabulary: &[],
+                allow_beam_rescore: request.allow_beam_rescore.unwrap_or(false),
+            },
         ) {
             Ok(t) => t.into(),
             Err(e) => Reply::Error(e.to_string()),

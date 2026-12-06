@@ -171,7 +171,7 @@ pub fn load_wav_mono16k(path: &Path) -> Result<Vec<f32>> {
             .collect()
     };
 
-    Ok(resample_linear(&mono, rate, 16_000))
+    Ok(resample_sinc(&mono, rate, WHISPER_SAMPLE_RATE))
 }
 
 pub fn write_wav_mono16k(path: &Path, samples: &[f32]) -> Result<()> {
@@ -195,19 +195,77 @@ pub fn write_wav_mono16k(path: &Path, samples: &[f32]) -> Result<()> {
     Ok(())
 }
 
-fn resample_linear(input: &[f32], from: u32, to: u32) -> Vec<f32> {
-    if from == to || input.is_empty() {
+/// Resample mono f32 audio to 16 kHz with anti-aliasing windowed-sinc filtering.
+pub fn resample_to_16k(input: &[f32], from: u32) -> Vec<f32> {
+    resample_sinc(input, from, WHISPER_SAMPLE_RATE)
+}
+
+/// Zero-dependency 32-tap Blackman-Harris windowed-sinc resampler.
+///
+/// Attenuates stopband frequencies above `0.90 * min(from, to) / 2` by >60 dB,
+/// preventing high-frequency sibilant aliasing when downsampling 48k/44.1k -> 16k.
+pub fn resample_sinc(input: &[f32], from: u32, to: u32) -> Vec<f32> {
+    if from == to || from == 0 || to == 0 || input.is_empty() {
         return input.to_vec();
     }
+    if input.len() == 1 {
+        let out_len = ((to as f64) / (from as f64)).round().max(1.0) as usize;
+        return vec![input[0]; out_len];
+    }
+
     let ratio = from as f64 / to as f64;
-    let out_len = ((input.len() as f64) / ratio).round() as usize;
+    let out_len = ((input.len() as f64) / ratio).round().max(1.0) as usize;
     let mut out = Vec::with_capacity(out_len);
+
+    // Cutoff in input-sample Nyquist units (0.90 * min(from, to) / 2 / from).
+    let cutoff = if to < from {
+        0.90 * (to as f64 / from as f64)
+    } else {
+        0.90
+    };
+    // Half-width of 16 output periods -> 32-tap kernel at output rate, scaled into
+    // input samples when downsampling so the anti-aliasing filter stays sharp.
+    let half_width_in = (16.0 * ratio.max(1.0)).ceil() as isize;
+    let half_width_f = half_width_in as f64;
+    let pi = std::f64::consts::PI;
+
     for i in 0..out_len {
-        let src = i as f64 * ratio;
-        let i0 = src.floor() as usize;
-        let i1 = (i0 + 1).min(input.len() - 1);
-        let t = (src - i0 as f64) as f32;
-        out.push(input[i0] * (1.0 - t) + input[i1] * t);
+        let center = i as f64 * ratio;
+        let center_idx = center.floor() as isize;
+        let start = (center_idx - half_width_in).max(0);
+        let end = (center_idx + half_width_in).min(input.len() as isize - 1);
+
+        let mut acc = 0.0f64;
+        let mut w_sum = 0.0f64;
+        for idx in start..=end {
+            let x = idx as f64 - center;
+            let u = x / half_width_f; // in [-1.0, 1.0]
+            if u.abs() >= 1.0 {
+                continue;
+            }
+            // Blackman-Harris 4-term window (centered at u = 0 -> t = 0.5).
+            let t = 0.5 * (u + 1.0);
+            let win = 0.35875
+                - 0.48829 * (2.0 * pi * t).cos()
+                + 0.14128 * (4.0 * pi * t).cos()
+                - 0.01168 * (6.0 * pi * t).cos();
+            let sx = cutoff * x;
+            let sinc = if sx.abs() < 1e-9 {
+                1.0
+            } else {
+                let px = pi * sx;
+                px.sin() / px
+            };
+            let w = sinc * win;
+            acc += input[idx as usize] as f64 * w;
+            w_sum += w;
+        }
+        let sample = if w_sum.abs() > 1e-12 {
+            (acc / w_sum) as f32
+        } else {
+            input[center_idx.clamp(0, input.len() as isize - 1) as usize]
+        };
+        out.push(sample);
     }
     out
 }
@@ -278,5 +336,40 @@ mod tests {
         let mut f = std::fs::File::create(&path).unwrap();
         f.write_all(b"hello").unwrap();
         assert!(load_wav_mono16k(&path).is_err());
+    }
+
+    #[test]
+    fn sinc_resampler_preserves_passband_and_attenuates_aliasing_stopband() {
+        let rate = 48_000u32;
+        let n = rate as usize / 2; // 0.5 s
+        let sine = |freq: f64| -> Vec<f32> {
+            (0..n)
+                .map(|i| (2.0 * std::f64::consts::PI * freq * (i as f64) / rate as f64).sin() as f32)
+                .collect()
+        };
+        let rms_mid = |s: &[f32]| -> f64 {
+            let skip = s.len() / 10;
+            let body = &s[skip..s.len() - skip];
+            (body.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / body.len() as f64).sqrt()
+        };
+
+        let in_1k = sine(1_000.0);
+        let out_1k = resample_to_16k(&in_1k, rate);
+        assert_eq!(out_1k.len(), 8_000);
+        let gain_db = 20.0 * (rms_mid(&out_1k) / rms_mid(&in_1k)).log10();
+        assert!(gain_db.abs() < 0.5, "1 kHz passband gain drift: {gain_db:.2} dB");
+
+        for stop_freq in [12_000.0, 18_000.0] {
+            let in_hi = sine(stop_freq);
+            let out_hi = resample_to_16k(&in_hi, rate);
+            let atten_db = 20.0 * (rms_mid(&out_hi).max(1e-9) / rms_mid(&in_hi)).log10();
+            assert!(
+                atten_db < -60.0,
+                "{stop_freq} Hz stopband attenuation insufficient: {atten_db:.2} dB"
+            );
+        }
+
+        assert!(resample_to_16k(&[], rate).is_empty());
+        assert_eq!(resample_to_16k(&[0.5, -0.5], 16_000), vec![0.5, -0.5]);
     }
 }

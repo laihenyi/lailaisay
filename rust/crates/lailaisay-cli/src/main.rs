@@ -527,7 +527,10 @@ async fn run_bench(
                 let segs: Vec<TranscriptionSegment> = case
                     .segments
                     .iter()
-                    .map(|s| TranscriptionSegment::new(s.text.clone(), s.start, s.end))
+                    .map(|s| {
+                        TranscriptionSegment::new(s.text.clone(), s.start, s.end)
+                            .with_confidence(s.mean_prob, s.min_prob, Vec::new())
+                    })
                     .collect();
                 (
                     case.raw_stt.clone().unwrap_or_default(),
@@ -540,7 +543,10 @@ async fn run_bench(
             let segs: Vec<TranscriptionSegment> = case
                 .segments
                 .iter()
-                .map(|s| TranscriptionSegment::new(s.text.clone(), s.start, s.end))
+                .map(|s| {
+                    TranscriptionSegment::new(s.text.clone(), s.start, s.end)
+                        .with_confidence(s.mean_prob, s.min_prob, Vec::new())
+                })
                 .collect();
             (
                 case.raw_stt.clone().unwrap_or_default(),

@@ -3,10 +3,12 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use lailaisay_core::TranscriptionSegment;
+use lailaisay_core::{TranscriptionSegment, UncertainSpan, UNCERTAIN_PROB_THRESHOLD};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
-use crate::{whisper_centiseconds_to_secs, Result, SttError, Transcriber, Transcript};
+use crate::{
+    whisper_centiseconds_to_secs, Result, SttError, TranscribeOptions, Transcriber, Transcript,
+};
 
 /// whisper.cpp decoder. Load once, transcribe many files.
 pub struct WhisperCppTranscriber {
@@ -59,14 +61,42 @@ impl Transcriber for WhisperCppTranscriber {
         language: Option<&str>,
         initial_prompt: Option<&str>,
     ) -> Result<Transcript> {
+        self.transcribe_pcm16k_with(
+            samples,
+            &TranscribeOptions {
+                language,
+                initial_prompt,
+                vocabulary: &[],
+                allow_beam_rescore: false,
+            },
+        )
+    }
+
+    fn transcribe_pcm16k_with(
+        &self,
+        samples: &[f32],
+        opts: &TranscribeOptions<'_>,
+    ) -> Result<Transcript> {
+        let language = opts.language;
+        let initial_prompt = opts.initial_prompt;
         crate::audio::log_pcm_stats(samples);
         if let Err(e) = crate::audio::maybe_save_last_wav(samples) {
             eprintln!("[lailaisay-stt] last.wav: {e}");
         }
+        let vad = crate::vad::trim_silence_16k(samples);
+        if vad.is_all_silence {
+            eprintln!("[lailaisay-stt] whisper skipped: VAD detected all silence");
+            return Ok(Transcript::plain(
+                String::new(),
+                language.map(str::to_string),
+            ));
+        }
         eprintln!(
-            "[lailaisay-stt] whisper language={} prompt_chars={}",
+            "[lailaisay-stt] whisper language={} prompt_chars={} vad_samples={}/{}",
             language.unwrap_or("auto"),
-            initial_prompt.map(|s| s.chars().count()).unwrap_or(0)
+            initial_prompt.map(|s| s.chars().count()).unwrap_or(0),
+            vad.samples.len(),
+            samples.len()
         );
 
         let ctx = self
@@ -109,16 +139,17 @@ impl Transcriber for WhisperCppTranscriber {
         let started = std::time::Instant::now();
         eprintln!(
             "[lailaisay-stt] starting Whisper inference ({} samples)",
-            samples.len()
+            vad.samples.len()
         );
         state
-            .full(params, samples)
+            .full(params, &vad.samples)
             .map_err(|e| SttError::Whisper(e.to_string()))?;
 
         eprintln!(
             "[lailaisay-stt] Whisper inference completed in {:.2}s",
             started.elapsed().as_secs_f64()
         );
+        let eot_id = ctx.token_eot();
         let n = state
             .full_n_segments()
             .map_err(|e| SttError::Whisper(e.to_string()))?;
@@ -139,10 +170,19 @@ impl Transcriber for WhisperCppTranscriber {
                 .unwrap_or(t0);
             let trimmed = seg.trim();
             if !trimmed.is_empty() {
-                segments.push(TranscriptionSegment::new(trimmed.to_string(), t0, t1));
+                let (mean_prob, min_prob, uncertain_spans) =
+                    extract_whisper_segment_confidence(&state, i, eot_id, trimmed);
+                segments.push(
+                    TranscriptionSegment::new(trimmed.to_string(), t0, t1).with_confidence(
+                        mean_prob,
+                        min_prob,
+                        uncertain_spans,
+                    ),
+                );
                 text.push_str(trimmed);
             }
         }
+        crate::vad::remap_segments(&mut segments, &vad.spans);
         let text = text.trim().to_string();
         if let Some(line) = lailaisay_core::format_unusable_whisper_log(
             &text,
@@ -157,4 +197,137 @@ impl Transcriber for WhisperCppTranscriber {
             segments,
         })
     }
+}
+
+/// Extract segment mean/min probabilities and contiguous low-confidence spans
+/// from whisper.cpp tokens while handling multi-token byte-level UTF-8 CJK glyphs.
+fn extract_whisper_segment_confidence(
+    state: &whisper_rs::WhisperState,
+    seg_idx: i32,
+    eot_id: i32,
+    trimmed_seg: &str,
+) -> (Option<f32>, Option<f32>, Vec<UncertainSpan>) {
+    let Ok(n_toks) = state.full_n_tokens(seg_idx) else {
+        return (None, None, Vec::new());
+    };
+    let mut probs: Vec<f32> = Vec::new();
+    let mut pieces: Vec<(String, f32)> = Vec::new();
+    let mut pending_replacement_prob: Option<f32> = None;
+
+    for t in 0..n_toks {
+        let Ok(id) = state.full_get_token_id(seg_idx, t) else {
+            continue;
+        };
+        if id >= eot_id {
+            continue;
+        }
+        let Ok(prob) = state.full_get_token_prob(seg_idx, t) else {
+            continue;
+        };
+        if !prob.is_finite() {
+            continue;
+        }
+        let Ok(tok_text) = state.full_get_token_text_lossy(seg_idx, t) else {
+            continue;
+        };
+        if tok_text.starts_with("<|") && tok_text.ends_with("|>") {
+            continue;
+        }
+        probs.push(prob);
+        if tok_text.contains('\u{FFFD}') {
+            // Partial UTF-8 BPE byte of a multi-byte CJK char; merge consecutive
+            // partial pieces and take the minimum probability across bytes.
+            pending_replacement_prob = Some(match pending_replacement_prob {
+                Some(prev) => prev.min(prob),
+                None => prob,
+            });
+            continue;
+        }
+        if let Some(p) = pending_replacement_prob.take() {
+            pieces.push(("\u{FFFD}".into(), p));
+        }
+        if !tok_text.is_empty() {
+            pieces.push((tok_text, prob));
+        }
+    }
+    if let Some(p) = pending_replacement_prob.take() {
+        pieces.push(("\u{FFFD}".into(), p));
+    }
+
+    if probs.is_empty() {
+        return (None, None, Vec::new());
+    }
+    let mean_prob = probs.iter().sum::<f32>() / probs.len() as f32;
+    let min_prob = probs.iter().copied().reduce(f32::min).unwrap_or(mean_prob);
+
+    // Map piece probabilities onto `trimmed_seg` characters sequentially.
+    let seg_chars: Vec<char> = trimmed_seg.chars().collect();
+    let mut char_probs = vec![mean_prob; seg_chars.len()];
+    let mut cursor = 0usize;
+    for (piece, p) in pieces {
+        if cursor >= seg_chars.len() {
+            break;
+        }
+        if piece == "\u{FFFD}" {
+            char_probs[cursor] = p;
+            cursor += 1;
+            continue;
+        }
+        let piece_trim = if cursor == 0 {
+            piece.trim_start()
+        } else {
+            piece.as_str()
+        };
+        let p_chars: Vec<char> = piece_trim.chars().collect();
+        if p_chars.is_empty() {
+            continue;
+        }
+        if cursor + p_chars.len() <= seg_chars.len()
+            && seg_chars[cursor..cursor + p_chars.len()] == p_chars[..]
+        {
+            for slot in &mut char_probs[cursor..cursor + p_chars.len()] {
+                *slot = p;
+            }
+            cursor += p_chars.len();
+        } else if let Some(found) = (cursor..=seg_chars.len().saturating_sub(p_chars.len()))
+            .find(|&pos| seg_chars[pos..pos + p_chars.len()] == p_chars[..])
+        {
+            for slot in &mut char_probs[found..found + p_chars.len()] {
+                *slot = p;
+            }
+            cursor = found + p_chars.len();
+        }
+    }
+
+    let spans = collect_uncertain_spans(&seg_chars, &char_probs);
+    (Some(mean_prob), Some(min_prob), spans)
+}
+
+fn collect_uncertain_spans(seg_chars: &[char], char_probs: &[f32]) -> Vec<UncertainSpan> {
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    while i < seg_chars.len() {
+        if char_probs[i] >= UNCERTAIN_PROB_THRESHOLD || seg_chars[i].is_whitespace() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut min_p = char_probs[i];
+        i += 1;
+        while i < seg_chars.len() && char_probs[i] < UNCERTAIN_PROB_THRESHOLD {
+            min_p = min_p.min(char_probs[i]);
+            i += 1;
+        }
+        let text: String = seg_chars[start..i].iter().collect();
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            spans.push(UncertainSpan {
+                text: trimmed.to_string(),
+                char_start: start,
+                char_end: i,
+                min_prob: min_p,
+            });
+        }
+    }
+    spans
 }

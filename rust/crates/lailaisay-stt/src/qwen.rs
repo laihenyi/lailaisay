@@ -5,10 +5,10 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use lailaisay_core::TranscriptionSegment;
+use lailaisay_core::{TranscriptionSegment, UncertainSpan, UNCERTAIN_PROB_THRESHOLD};
 use transcribe_cpp::{Feature, Model, RunOptions, Session};
 
-use crate::{Result, SttError, Transcriber, Transcript, WHISPER_SAMPLE_RATE};
+use crate::{Result, SttError, TranscribeOptions, Transcriber, Transcript, WHISPER_SAMPLE_RATE};
 
 fn error(e: impl std::fmt::Display) -> SttError {
     SttError::Whisper(e.to_string())
@@ -55,7 +55,37 @@ impl Transcriber for QwenTranscriber {
         language: Option<&str>,
         initial_prompt: Option<&str>,
     ) -> Result<Transcript> {
+        self.transcribe_pcm16k_with(
+            samples,
+            &TranscribeOptions {
+                language,
+                initial_prompt,
+                vocabulary: &[],
+                allow_beam_rescore: false,
+            },
+        )
+    }
+
+    fn transcribe_pcm16k_with(
+        &self,
+        samples: &[f32],
+        opts: &TranscribeOptions<'_>,
+    ) -> Result<Transcript> {
+        let language = opts.language;
+        let initial_prompt = opts.initial_prompt;
         crate::audio::log_pcm_stats(samples);
+        if let Err(e) = crate::audio::maybe_save_last_wav(samples) {
+            eprintln!("[lailaisay-stt] last.wav: {e}");
+        }
+        let vad = crate::vad::trim_silence_16k(samples);
+        if vad.is_all_silence {
+            eprintln!("[lailaisay-stt] qwen3-asr skipped: VAD detected all silence");
+            return Ok(Transcript::plain(
+                String::new(),
+                language.map(str::to_string),
+            ));
+        }
+
         let mut options = RunOptions::default();
         // "zh-TW" → "zh"; Traditional output is a post-step, as with Whisper.
         options.language = language
@@ -66,29 +96,177 @@ impl Transcriber for QwenTranscriber {
                 options.prompt = Some(prompt.to_string());
             }
         }
-        let started = std::time::Instant::now();
-        let result = self
-            .session
-            .lock()
-            .map_err(error)?
-            .run(samples, &options)
-            .map_err(error)?;
-        eprintln!(
-            "[lailaisay-stt] qwen3-asr inference {:.3}s",
-            started.elapsed().as_secs_f64()
+        if !opts.vocabulary.is_empty() && self.model.supports(Feature::Vocabulary) {
+            options.vocabulary = opts.vocabulary.to_vec();
+        }
+
+        // Fast-path preservation for Qwen3-ASR: single-clause clips (no >=0.50s
+        // inter-clause pause) always execute in a single session.run() call.
+        let clause_groups = crate::vad::clause_groups(
+            &vad.spans,
+            (WHISPER_SAMPLE_RATE as usize) / 2, // 0.50s pause threshold
+            8,
         );
-        let text = result.text.trim().to_string();
-        let duration = samples.len() as f64 / WHISPER_SAMPLE_RATE as f64;
-        // One segment over the whole clip so clause-boundary punctuation still runs.
-        let segments = if text.is_empty() {
-            Vec::new()
+        let started = std::time::Instant::now();
+        let mut session = self.session.lock().map_err(error)?;
+
+        let (text, segments) = if clause_groups.len() <= 1 {
+            let result = session.run(&vad.samples, &options).map_err(error)?;
+            let mut segs = segments_from_transcribe_cpp(&result, vad.samples.len());
+            crate::vad::remap_segments(&mut segs, &vad.spans);
+            let joined = if !segs.is_empty() {
+                segs.iter().map(|s| s.text.as_str()).collect::<String>()
+            } else {
+                result.text.trim().to_string()
+            };
+            (joined, segs)
         } else {
-            vec![TranscriptionSegment::new(text.clone(), 0.0, duration)]
+            let mut segs = Vec::with_capacity(clause_groups.len());
+            let mut joined = String::new();
+            for (orig_start, orig_end) in clause_groups {
+                let slice = &samples[orig_start..orig_end.min(samples.len())];
+                if slice.is_empty() {
+                    continue;
+                }
+                let result = session.run(slice, &options).map_err(error)?;
+                let seg_text = result.text.trim().to_string();
+                if seg_text.is_empty() {
+                    continue;
+                }
+                let (mean_prob, min_prob, spans) =
+                    confidence_from_tokens(&result.tokens, None, &seg_text);
+                let t0 = orig_start as f64 / WHISPER_SAMPLE_RATE as f64;
+                let t1 = orig_end as f64 / WHISPER_SAMPLE_RATE as f64;
+                joined.push_str(&seg_text);
+                segs.push(
+                    TranscriptionSegment::new(seg_text, t0, t1).with_confidence(
+                        mean_prob,
+                        min_prob,
+                        spans,
+                    ),
+                );
+            }
+            (joined, segs)
         };
+        eprintln!(
+            "[lailaisay-stt] qwen3-asr inference {:.3}s segments={} vocab={}",
+            started.elapsed().as_secs_f64(),
+            segments.len(),
+            options.vocabulary.len()
+        );
         Ok(Transcript {
             text,
             language: language.map(str::to_string),
             segments,
         })
     }
+}
+
+fn segments_from_transcribe_cpp(
+    result: &transcribe_cpp::Transcript,
+    trimmed_sample_len: usize,
+) -> Vec<TranscriptionSegment> {
+    if !result.segments.is_empty() {
+        let mut out = Vec::with_capacity(result.segments.len());
+        for (idx, seg) in result.segments.iter().enumerate() {
+            let trimmed = seg.text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (mean_prob, min_prob, spans) =
+                confidence_from_tokens(&result.tokens, Some(idx as i32), trimmed);
+            let t0 = (seg.t0_ms.max(0) as f64) / 1000.0;
+            let t1 = (seg.t1_ms.max(seg.t0_ms) as f64) / 1000.0;
+            out.push(
+                TranscriptionSegment::new(trimmed.to_string(), t0, t1).with_confidence(
+                    mean_prob,
+                    min_prob,
+                    spans,
+                ),
+            );
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    let text = result.text.trim().to_string();
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let (mean_prob, min_prob, spans) = confidence_from_tokens(&result.tokens, None, &text);
+    let duration = trimmed_sample_len as f64 / WHISPER_SAMPLE_RATE as f64;
+    vec![TranscriptionSegment::new(text, 0.0, duration).with_confidence(mean_prob, min_prob, spans)]
+}
+
+fn confidence_from_tokens(
+    tokens: &[transcribe_cpp::Token],
+    seg_filter: Option<i32>,
+    trimmed_text: &str,
+) -> (Option<f32>, Option<f32>, Vec<UncertainSpan>) {
+    let mut probs = Vec::new();
+    let mut pieces: Vec<(&str, f32)> = Vec::new();
+    for tok in tokens {
+        if let Some(want_seg) = seg_filter {
+            if tok.seg_index != want_seg {
+                continue;
+            }
+        }
+        if !tok.p.is_finite() || tok.p <= 0.0 {
+            continue;
+        }
+        probs.push(tok.p);
+        if !tok.text.is_empty() {
+            pieces.push((tok.text.as_str(), tok.p));
+        }
+    }
+    if probs.is_empty() {
+        return (None, None, Vec::new());
+    }
+    let mean_prob = probs.iter().sum::<f32>() / probs.len() as f32;
+    let min_prob = probs.iter().copied().reduce(f32::min).unwrap_or(mean_prob);
+
+    let chars: Vec<char> = trimmed_text.chars().collect();
+    let mut char_probs = vec![mean_prob; chars.len()];
+    let mut cursor = 0usize;
+    for (piece, p) in pieces {
+        let p_chars: Vec<char> = piece.trim().chars().collect();
+        if p_chars.is_empty() || cursor >= chars.len() {
+            continue;
+        }
+        if let Some(found) = (cursor..=chars.len().saturating_sub(p_chars.len()))
+            .find(|&pos| chars[pos..pos + p_chars.len()] == p_chars[..])
+        {
+            for slot in &mut char_probs[found..found + p_chars.len()] {
+                *slot = p;
+            }
+            cursor = found + p_chars.len();
+        }
+    }
+
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if char_probs[i] >= UNCERTAIN_PROB_THRESHOLD || chars[i].is_whitespace() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut min_p = char_probs[i];
+        i += 1;
+        while i < chars.len() && char_probs[i] < UNCERTAIN_PROB_THRESHOLD {
+            min_p = min_p.min(char_probs[i]);
+            i += 1;
+        }
+        let span_text: String = chars[start..i].iter().collect();
+        let span_trim = span_text.trim();
+        if !span_trim.is_empty() {
+            spans.push(UncertainSpan {
+                text: span_trim.to_string(),
+                char_start: start,
+                char_end: i,
+                min_prob: min_p,
+            });
+        }
+    }
+    (Some(mean_prob), Some(min_prob), spans)
 }

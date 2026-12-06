@@ -7,9 +7,17 @@
 //! Tray latency is fixed by setting status + `set_icon` *before* this open,
 //! so a slow device open happens behind an already-Active icon.
 
+/// Extra capture time after hotkey release so trailing syllables are not clipped.
+pub const TAIL_HANGOVER_MS: u64 = 150;
+
 /// `Fire::DelayedStart` must not begin capture after cancel / `StartNow`.
 pub fn delayed_start_still_wanted(cancelled: bool) -> bool {
     !cancelled
+}
+
+/// `Fire::TailStop(seq)` only dispatches when no newer press or cancel superseded it.
+pub fn tail_stop_still_valid(seq: u64, current: u64) -> bool {
+    seq == current
 }
 
 /// Open the default input on the **current** thread. Do not send the result
@@ -31,6 +39,13 @@ mod tests {
     fn delayed_start_skipped_after_cancel() {
         assert!(delayed_start_still_wanted(false));
         assert!(!delayed_start_still_wanted(true));
+    }
+
+    #[test]
+    fn tail_stop_sequence_rejects_stale_timers() {
+        assert!(tail_stop_still_valid(3, 3));
+        assert!(!tail_stop_still_valid(2, 3));
+        assert_eq!(TAIL_HANGOVER_MS, 150);
     }
 
     /// Documents the contract: the recorder type is stored locally, never

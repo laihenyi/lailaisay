@@ -87,10 +87,26 @@ impl Transcriber for ProcessTranscriber {
         language: Option<&str>,
         initial_prompt: Option<&str>,
     ) -> Result<Transcript> {
+        self.transcribe_pcm16k_with(
+            samples,
+            &crate::TranscribeOptions {
+                language,
+                initial_prompt,
+                vocabulary: &[],
+                allow_beam_rescore: false,
+            },
+        )
+    }
+    fn transcribe_pcm16k_with(
+        &self,
+        samples: &[f32],
+        opts: &crate::TranscribeOptions<'_>,
+    ) -> Result<Transcript> {
         let request = serde_json::to_string(&Request {
             samples: samples.to_vec(),
-            language: language.map(str::to_owned),
-            prompt: initial_prompt.map(str::to_owned),
+            language: opts.language.map(str::to_owned),
+            prompt: opts.initial_prompt.map(str::to_owned),
+            allow_beam_rescore: opts.allow_beam_rescore.then_some(true),
         })
         .map_err(error)?;
         let mut state = self.state.lock().map_err(error)?;
@@ -246,5 +262,32 @@ done"#;
         let stt = transcriber(dir.path().join("model"), vec![("CPU", broken)]);
         assert!(stt.transcribe_pcm16k(&[0.1], None, None).is_err());
         assert!(stt.device_note().unwrap().contains("皆失敗"));
+    }
+
+    #[test]
+    fn worker_protocol_roundtrips_confidence_and_legacy_replies() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf_body = r#"echo '{"Ready":{"device":"CPU fixture"}}'
+while IFS= read -r line; do
+  echo '{"Transcript":{"text":"強調當則","language":"zh","segments":[["強調當則",0.0,1.2]],"segment_confidence":[{"mean_prob":0.82,"min_prob":0.41,"uncertain_spans":[{"text":"當則","charStart":2,"charEnd":4,"minProb":0.41}]}]}}'
+done"#;
+        let cpu = script(dir.path(), "cpu-conf", conf_body);
+        let stt = transcriber(dir.path().join("model"), vec![("CPU", cpu)]);
+        let t = stt
+            .transcribe_pcm16k_with(
+                &[0.1, 0.2],
+                &crate::TranscribeOptions {
+                    language: Some("zh"),
+                    initial_prompt: None,
+                    vocabulary: &[],
+                    allow_beam_rescore: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(t.text, "強調當則");
+        assert_eq!(t.segments[0].mean_prob, Some(0.82));
+        assert_eq!(t.min_prob(), Some(0.41));
+        assert_eq!(t.uncertain_spans().len(), 1);
+        assert_eq!(t.uncertain_spans()[0].text, "當則");
     }
 }

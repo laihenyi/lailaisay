@@ -64,7 +64,10 @@ pub use pipeline::{
     MIXED_LANGUAGE_PRESERVE, POLISH_FEWSHOT_ZH, RAW_TRANSCRIPT_CLOSE, RAW_TRANSCRIPT_OPEN,
     RAW_TRANSCRIPT_PREAMBLE, WHISPER_EN_DIGIT_PROMPT, WHISPER_ZH_DIGIT_PROMPT,
 };
-pub use punctuation::{punctuated_text, sanitize_transcription_segments, TranscriptionSegment};
+pub use punctuation::{
+    punctuated_text, sanitize_transcription_segments, TranscriptionSegment, UncertainSpan,
+    UNCERTAIN_PROB_THRESHOLD,
+};
 pub use settings::{
     is_stock_enhancement_prompt, AiEnhancementMode, AiPolishStyle, AiProviderType,
     LailaisaySettings, ModelWarmStatus, OutputStyle, DEFAULT_ENHANCEMENT_PROMPT,

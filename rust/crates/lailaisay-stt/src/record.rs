@@ -28,7 +28,9 @@ pub fn record_seconds(seconds: f64, device_name: Option<&str>) -> Result<Vec<f32
         .map_err(|e| SttError::Record(e.to_string()))?;
     let sample_rate = config.sample_rate().0;
     let channels = config.channels() as usize;
-    let collected: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
+    let collected: Arc<Mutex<Vec<f32>>> =
+        Arc::new(Mutex::new(Vec::with_capacity(sample_rate as usize * 10)));
+    let max_samples = sample_rate as usize * 300;
     let buf = collected.clone();
 
     let err_fn = |e| eprintln!("[lailaisay-stt] cpal error: {e}");
@@ -39,7 +41,7 @@ pub fn record_seconds(seconds: f64, device_name: Option<&str>) -> Result<Vec<f32
             device
                 .build_input_stream(
                     &config.into(),
-                    move |data: &[f32], _| append_frames(data, channels, &buf),
+                    move |data: &[f32], _| append_frames(data, channels, &buf, max_samples),
                     err_fn,
                     None,
                 )
@@ -53,7 +55,7 @@ pub fn record_seconds(seconds: f64, device_name: Option<&str>) -> Result<Vec<f32
                     move |data: &[i16], _| {
                         let f: Vec<f32> =
                             data.iter().map(|s| *s as f32 / i16::MAX as f32).collect();
-                        append_frames(&f, channels, &buf);
+                        append_frames(&f, channels, &buf, max_samples);
                     },
                     err_fn,
                     None,
@@ -108,7 +110,9 @@ impl LiveRecorder {
             .map_err(|e| SttError::Record(e.to_string()))?;
         let sample_rate = config.sample_rate().0;
         let channels = config.channels() as usize;
-        let collected: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
+        let collected: Arc<Mutex<Vec<f32>>> =
+            Arc::new(Mutex::new(Vec::with_capacity(sample_rate as usize * 10)));
+        let max_samples = sample_rate as usize * 300;
         let buf = collected.clone();
         let err_fn = |e| eprintln!("[lailaisay-stt] cpal error: {e}");
 
@@ -118,7 +122,7 @@ impl LiveRecorder {
                 device
                     .build_input_stream(
                         &config.into(),
-                        move |data: &[f32], _| append_frames(data, channels, &buf),
+                        move |data: &[f32], _| append_frames(data, channels, &buf, max_samples),
                         err_fn,
                         None,
                     )
@@ -132,7 +136,7 @@ impl LiveRecorder {
                         move |data: &[i16], _| {
                             let f: Vec<f32> =
                                 data.iter().map(|s| *s as f32 / i16::MAX as f32).collect();
-                            append_frames(&f, channels, &buf);
+                            append_frames(&f, channels, &buf, max_samples);
                         },
                         err_fn,
                         None,
@@ -154,6 +158,11 @@ impl LiveRecorder {
         })
     }
 
+    /// Stop capture and discard PCM without resampling (used on cancel / short tap).
+    pub fn cancel(self) {
+        drop(self._stream);
+    }
+
     pub fn stop(self) -> Result<Vec<f32>> {
         eprintln!("[lailaisay-stt] stopping microphone stream");
         drop(self._stream);
@@ -163,38 +172,29 @@ impl LiveRecorder {
             .lock()
             .map_err(|e| SttError::Record(e.to_string()))?
             .clone();
-        Ok(resample_to_16k(&samples, self.sample_rate))
+        Ok(crate::audio::resample_to_16k(&samples, self.sample_rate))
     }
 }
 
-fn append_frames(data: &[f32], channels: usize, buf: &Mutex<Vec<f32>>) {
+fn append_frames(data: &[f32], channels: usize, buf: &Mutex<Vec<f32>>, max_samples: usize) {
     let mut guard = buf.lock().expect("record buffer");
+    if guard.len() >= max_samples {
+        return;
+    }
     if channels <= 1 {
-        guard.extend_from_slice(data);
+        let take = data.len().min(max_samples - guard.len());
+        guard.extend_from_slice(&data[..take]);
         return;
     }
     for frame in data.chunks(channels) {
+        if guard.len() >= max_samples {
+            break;
+        }
         let mono = frame.iter().sum::<f32>() / channels as f32;
         guard.push(mono);
     }
 }
 
 fn resample_to_16k(input: &[f32], from: u32) -> Vec<f32> {
-    if from == 16_000 {
-        return input.to_vec();
-    }
-    let ratio = from as f64 / 16_000.0;
-    if input.is_empty() {
-        return Vec::new();
-    }
-    let out_len = ((input.len() as f64) / ratio).round() as usize;
-    let mut out = Vec::with_capacity(out_len);
-    for i in 0..out_len {
-        let src = i as f64 * ratio;
-        let i0 = src.floor() as usize;
-        let i1 = (i0 + 1).min(input.len() - 1);
-        let t = (src - i0 as f64) as f32;
-        out.push(input[i0] * (1.0 - t) + input[i1] * t);
-    }
-    out
+    crate::audio::resample_to_16k(input, from)
 }

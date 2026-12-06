@@ -10,13 +10,13 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use lailaisay_core::TranscriptionSegment;
+use lailaisay_core::{TranscriptionSegment, UncertainSpan};
 use thiserror::Error;
 
 pub mod audio;
 pub use audio::{
     empty_speech_status, last_wav_destination_from, log_pcm_stats, maybe_save_last_wav, pcm_stats,
-    PcmStats, SHORT_HOLD_SECS, SILENT_PEAK, WHISPER_SAMPLE_RATE,
+    resample_sinc, resample_to_16k, PcmStats, SHORT_HOLD_SECS, SILENT_PEAK, WHISPER_SAMPLE_RATE,
 };
 pub mod dummy;
 #[cfg(feature = "gpu-probe")]
@@ -27,6 +27,7 @@ pub mod process_whisper;
 pub(crate) mod sidecar;
 #[cfg(feature = "mic")]
 pub mod record;
+pub mod vad;
 pub mod worker_protocol;
 
 #[cfg(feature = "whisper")]
@@ -110,6 +111,54 @@ impl Transcript {
             Some(self.segments.as_slice())
         }
     }
+
+    /// Mean acoustic probability across segments that reported confidence.
+    pub fn mean_prob(&self) -> Option<f32> {
+        let mut sum = 0.0f32;
+        let mut count = 0usize;
+        for seg in &self.segments {
+            if let Some(p) = seg.mean_prob.or(seg.min_prob) {
+                sum += p;
+                count += 1;
+            }
+        }
+        (count > 0).then(|| sum / count as f32)
+    }
+
+    /// Minimum acoustic probability across segments that reported confidence.
+    pub fn min_prob(&self) -> Option<f32> {
+        self.segments
+            .iter()
+            .filter_map(|s| s.min_prob.or(s.mean_prob))
+            .reduce(f32::min)
+    }
+
+    /// Flatten segment-level uncertain spans into `self.text` character offsets.
+    pub fn uncertain_spans(&self) -> Vec<UncertainSpan> {
+        let mut out = Vec::new();
+        let mut char_offset = 0usize;
+        for seg in &self.segments {
+            for sp in &seg.uncertain_spans {
+                out.push(UncertainSpan {
+                    text: sp.text.clone(),
+                    char_start: char_offset + sp.char_start,
+                    char_end: char_offset + sp.char_end,
+                    min_prob: sp.min_prob,
+                });
+            }
+            char_offset += seg.text.chars().count();
+        }
+        out
+    }
+}
+
+/// Extended per-utterance STT options (vocabulary hints, beam rescore toggle).
+#[derive(Debug, Clone, Default)]
+pub struct TranscribeOptions<'a> {
+    pub language: Option<&'a str>,
+    pub initial_prompt: Option<&'a str>,
+    pub vocabulary: &'a [String],
+    pub allow_beam_rescore: bool,
 }
 
 pub trait Transcriber: Send + Sync {
@@ -124,6 +173,14 @@ pub trait Transcriber: Send + Sync {
         initial_prompt: Option<&str>,
     ) -> Result<Transcript>;
 
+    fn transcribe_pcm16k_with(
+        &self,
+        samples: &[f32],
+        opts: &TranscribeOptions<'_>,
+    ) -> Result<Transcript> {
+        self.transcribe_pcm16k(samples, opts.language, opts.initial_prompt)
+    }
+
     fn transcribe_wav(
         &self,
         path: &Path,
@@ -132,6 +189,15 @@ pub trait Transcriber: Send + Sync {
     ) -> Result<Transcript> {
         let samples = audio::load_wav_mono16k(path)?;
         self.transcribe_pcm16k(&samples, language, initial_prompt)
+    }
+
+    fn transcribe_wav_with(
+        &self,
+        path: &Path,
+        opts: &TranscribeOptions<'_>,
+    ) -> Result<Transcript> {
+        let samples = audio::load_wav_mono16k(path)?;
+        self.transcribe_pcm16k_with(&samples, opts)
     }
 }
 
