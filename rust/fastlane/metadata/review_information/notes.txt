@@ -14,13 +14,13 @@ HOW TO TEST (first launch)
 4. 試用一下: press and HOLD ⌘⇧Space, speak (Traditional Chinese or English), release. The recognized text appears in the window and the wizard shows 設定完成 (Setup complete). Press 開始使用 (Start using).
 5. Open any app with a text field (TextEdit or Notes), hold ⌘⇧Space, speak, release. The status shows a green 已複製 (Copied); the transcript is on the clipboard, paste it with ⌘V. This build never injects keystrokes into other apps.
 
-Speech recognition runs entirely on-device with whisper.cpp (Metal) or, if the user chooses it, Qwen3-ASR via the bundled transcribe.cpp (Metal). If dictation produces no speech, the status still stays green.
+Speech recognition runs entirely on-device with whisper.cpp (Metal) or, if the user chooses it, Qwen3-ASR (default recommended) or Breeze-ASR-25 (Apache-2.0, MediaTek Research, optional Taiwanese Mandarin GGUF) via the bundled transcribe.cpp (Metal). If dictation produces no speech, the status still stays green.
 
 Earlier versions: build 6 added Qwen3-ASR as an optional model (GGUF, Apache-2.0, Alibaba Qwen team). Build 5 removed the optional AI polish feature from this build entirely, so no third-party AI service is bundled or reachable, and the App Privacy answers ("Data Not Collected") are accurate.
 
 SANDBOX ENTITLEMENTS
 - com.apple.security.device.audio-input: microphone recording while the hotkey is held.
-- com.apple.security.network.client: one-time speech model download (Whisper or Qwen3-ASR) from huggingface.co (the app's only network use).
+- com.apple.security.network.client: one-time speech model download (Whisper, Qwen3-ASR, or Breeze-ASR-25) from huggingface.co (the app's only network use).
 - com.apple.security.files.user-selected.read-only: importing a custom-dictionary JSON file chosen by the user in an Open panel.
 
 Global hotkey uses Carbon RegisterEventHotKey (no Accessibility / Input Monitoring permission). Output is clipboard-only in the App Store build.

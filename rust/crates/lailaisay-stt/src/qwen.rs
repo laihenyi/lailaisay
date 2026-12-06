@@ -1,4 +1,4 @@
-//! Qwen3-ASR GGUF models through transcribe.cpp (ggml, Metal on Apple Silicon).
+//! Qwen3-ASR and Breeze-ASR-25 GGUF models through transcribe.cpp (ggml, Metal on Apple Silicon).
 //!
 //! Compiled with the `qwen` feature on macOS. transcribe.cpp is linked as a
 //! shared library so its ggml does not collide with whisper.cpp's copy.
@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use lailaisay_core::{TranscriptionSegment, UncertainSpan, UNCERTAIN_PROB_THRESHOLD};
-use transcribe_cpp::{Feature, Model, RunOptions, Session};
+use transcribe_cpp::{Feature, Model, RunExtension, RunOptions, Session, WhisperRunOptions};
 
 use crate::{Result, SttError, TranscribeOptions, Transcriber, Transcript, WHISPER_SAMPLE_RATE};
 
@@ -14,16 +14,21 @@ fn error(e: impl std::fmt::Display) -> SttError {
     SttError::Whisper(e.to_string())
 }
 
-pub struct QwenTranscriber {
+pub struct TranscribeCppTranscriber {
     // `Session` holds its own reference to the model; keep `Model` for feature probes.
     model: Model,
     session: Mutex<Session>,
     backend: String,
+    is_breeze: bool,
 }
 
-impl QwenTranscriber {
+/// Backward-compatible type alias.
+pub type QwenTranscriber = TranscribeCppTranscriber;
+
+impl TranscribeCppTranscriber {
     pub fn load(path: &Path) -> Result<Self> {
         let started = std::time::Instant::now();
+        let is_breeze = crate::is_breeze_asr_gguf_model(path);
         let model = Model::load(path).map_err(error)?;
         let session = model.session().map_err(error)?;
         let backend = format!("{:?}", model.backend());
@@ -32,7 +37,8 @@ impl QwenTranscriber {
         let mut session = session;
         let _ = session.run(&silence, &RunOptions::default());
         eprintln!(
-            "[lailaisay-stt] qwen3-asr load {} backend={backend} in {:.2}s",
+            "[lailaisay-stt] {} load {} backend={backend} in {:.2}s",
+            if is_breeze { "breeze-asr-25" } else { "qwen3-asr" },
             path.display(),
             started.elapsed().as_secs_f64()
         );
@@ -40,13 +46,19 @@ impl QwenTranscriber {
             model,
             session: Mutex::new(session),
             backend,
+            is_breeze,
         })
     }
 }
 
-impl Transcriber for QwenTranscriber {
+impl Transcriber for TranscribeCppTranscriber {
     fn device_note(&self) -> Option<String> {
-        Some(format!("Qwen3-ASR · {}", self.backend))
+        let name = if self.is_breeze {
+            "Breeze-ASR-25"
+        } else {
+            "Qwen3-ASR"
+        };
+        Some(format!("{name} · {}", self.backend))
     }
 
     fn transcribe_pcm16k(
@@ -91,22 +103,42 @@ impl Transcriber for QwenTranscriber {
         options.language = language
             .map(|l| l.split(['-', '_']).next().unwrap_or(l).to_string())
             .filter(|l| !l.is_empty());
-        if let Some(prompt) = initial_prompt.filter(|p| !p.is_empty()) {
-            if self.model.supports(Feature::ContextPrompt) {
-                options.prompt = Some(prompt.to_string());
+        if self.is_breeze {
+            // Breeze-ASR-25 is Whisper-large-v2 architecture inside transcribe.cpp.
+            // transcribe-cpp 0.3.1 forbids combining WhisperRunOptions::initial_prompt
+            // with RunOptions::prompt/vocabulary, so leave prompt/vocabulary unset here.
+            options.family = Some(RunExtension::Whisper(WhisperRunOptions {
+                initial_prompt: initial_prompt
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_owned),
+                temperature: Some(crate::whisper_decode::TEMPERATURE),
+                temperature_inc: Some(crate::whisper_decode::TEMPERATURE_INC),
+                no_speech_thold: Some(crate::whisper_decode::NO_SPEECH_THOLD),
+                logprob_thold: Some(crate::whisper_decode::LOGPROB_THOLD),
+                ..Default::default()
+            }));
+        } else {
+            if let Some(prompt) = initial_prompt.filter(|p| !p.is_empty()) {
+                if self.model.supports(Feature::ContextPrompt) {
+                    options.prompt = Some(prompt.to_string());
+                }
+            }
+            if !opts.vocabulary.is_empty() && self.model.supports(Feature::Vocabulary) {
+                options.vocabulary = opts.vocabulary.to_vec();
             }
         }
-        if !opts.vocabulary.is_empty() && self.model.supports(Feature::Vocabulary) {
-            options.vocabulary = opts.vocabulary.to_vec();
-        }
 
-        // Fast-path preservation for Qwen3-ASR: single-clause clips (no >=0.50s
-        // inter-clause pause) always execute in a single session.run() call.
-        let clause_groups = crate::vad::clause_groups(
-            &vad.spans,
-            (WHISPER_SAMPLE_RATE as usize) / 2, // 0.50s pause threshold
-            8,
-        );
+        // Fast-path preservation: single-clause clips (and Breeze-ASR-25 which
+        // emits native Whisper segments) run in a single session.run() call.
+        let clause_groups = if self.is_breeze {
+            Vec::new()
+        } else {
+            crate::vad::clause_groups(
+                &vad.spans,
+                (WHISPER_SAMPLE_RATE as usize) / 2, // 0.50s pause threshold
+                8,
+            )
+        };
         let started = std::time::Instant::now();
         let mut session = self.session.lock().map_err(error)?;
 
@@ -149,7 +181,12 @@ impl Transcriber for QwenTranscriber {
             (joined, segs)
         };
         eprintln!(
-            "[lailaisay-stt] qwen3-asr inference {:.3}s segments={} vocab={}",
+            "[lailaisay-stt] {} inference {:.3}s segments={} vocab={}",
+            if self.is_breeze {
+                "breeze-asr-25"
+            } else {
+                "qwen3-asr"
+            },
             started.elapsed().as_secs_f64(),
             segments.len(),
             options.vocabulary.len()

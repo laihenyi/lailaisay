@@ -36,10 +36,16 @@ pub mod whisper;
 #[cfg(all(feature = "qwen", target_os = "macos"))]
 pub mod qwen;
 
-/// Whether this build can run Qwen3-ASR (macOS with the `qwen` feature). Menus hide the
-/// models otherwise, so Windows and non-`qwen` builds never offer a model they cannot load.
-pub const fn qwen_supported() -> bool {
+/// Whether this build can run transcribe.cpp GGUF models (Qwen3-ASR and
+/// Breeze-ASR-25 on macOS with the `qwen` feature). Menus hide these models
+/// otherwise so Windows and non-`qwen` builds never offer unloadable weights.
+pub const fn transcribe_cpp_supported() -> bool {
     cfg!(all(feature = "qwen", target_os = "macos"))
+}
+
+/// Backward-compatible alias for [`transcribe_cpp_supported`].
+pub const fn qwen_supported() -> bool {
+    transcribe_cpp_supported()
 }
 
 /// Qwen3-ASR GGUF files (transcribe.cpp), as opposed to whisper.cpp ggml/gguf weights.
@@ -52,6 +58,23 @@ pub fn is_qwen_asr_model(path: &Path) -> bool {
             n.starts_with("qwen3-asr") && n.ends_with(".gguf")
         })
         .unwrap_or(false)
+}
+
+/// MediaTek Research Breeze-ASR-25 GGUF files (Whisper-large-v2 architecture
+/// converted for transcribe.cpp, e.g. `Breeze-ASR-25-Q4_K_M.gguf`).
+pub fn is_breeze_asr_gguf_model(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| {
+            let n = n.to_ascii_lowercase();
+            n.starts_with("breeze-asr") && n.ends_with(".gguf")
+        })
+        .unwrap_or(false)
+}
+
+/// Any model file loaded via the bundled `transcribe.cpp` runtime (Qwen3-ASR or Breeze-ASR-25 GGUF).
+pub fn is_transcribe_cpp_model(path: &Path) -> bool {
+    is_qwen_asr_model(path) || is_breeze_asr_gguf_model(path)
 }
 
 #[derive(Debug, Error)]
@@ -207,6 +230,8 @@ pub enum BackendKind {
     Whisper,
     /// Qwen3-ASR GGUF via transcribe.cpp (`qwen` feature, macOS).
     Qwen,
+    /// Generalized transcribe.cpp GGUF backend (e.g. Breeze-ASR-25 on macOS).
+    TranscribeCpp,
 }
 
 impl BackendKind {
@@ -215,6 +240,7 @@ impl BackendKind {
             "dummy" | "fixture" => Some(Self::Dummy),
             "whisper" | "whisper.cpp" | "whisper-cpp" => Some(Self::Whisper),
             "qwen" | "qwen3-asr" => Some(Self::Qwen),
+            "breeze" | "breeze-asr" | "transcribe-cpp" => Some(Self::TranscribeCpp),
             _ => None,
         }
     }
@@ -228,9 +254,9 @@ pub fn open_backend(
 ) -> Result<Box<dyn Transcriber>> {
     match kind {
         BackendKind::Dummy => Ok(Box::new(dummy::DummyTranscriber::new(sidecar_root))),
-        BackendKind::Qwen => {
+        BackendKind::Qwen | BackendKind::TranscribeCpp => {
             let path = model.ok_or_else(|| {
-                SttError::Whisper("pass --model / path to a Qwen3-ASR .gguf file".into())
+                SttError::Whisper("pass --model / path to a Qwen3-ASR or Breeze-ASR-25 .gguf file".into())
             })?;
             open_qwen(path)
         }
@@ -273,10 +299,12 @@ fn open_qwen(_path: &Path) -> Result<Box<dyn Transcriber>> {
     ))
 }
 
-/// The backend a model file needs: Qwen3-ASR GGUF vs. whisper.cpp.
+/// The backend a model file needs: Qwen3-ASR / Breeze-ASR-25 GGUF vs. whisper.cpp.
 pub fn backend_for_model(path: &Path) -> BackendKind {
     if is_qwen_asr_model(path) {
         BackendKind::Qwen
+    } else if is_breeze_asr_gguf_model(path) {
+        BackendKind::TranscribeCpp
     } else {
         BackendKind::Whisper
     }
@@ -352,6 +380,23 @@ mod timestamp_tests {
         assert_eq!(
             crate::backend_for_model(Path::new("ggml-tiny.bin")),
             crate::BackendKind::Whisper
+        );
+        assert!(crate::is_breeze_asr_gguf_model(Path::new(
+            "/m/Breeze-ASR-25-Q4_K_M.gguf"
+        )));
+        assert!(crate::is_transcribe_cpp_model(Path::new(
+            "Breeze-ASR-25-Q8_0.gguf"
+        )));
+        assert!(!crate::is_breeze_asr_gguf_model(Path::new(
+            "Breeze-ASR-25.bin"
+        )));
+        assert_eq!(
+            crate::backend_for_model(Path::new("Breeze-ASR-25-Q4_K_M.gguf")),
+            crate::BackendKind::TranscribeCpp
+        );
+        assert_eq!(
+            crate::BackendKind::parse("breeze"),
+            Some(crate::BackendKind::TranscribeCpp)
         );
     }
 

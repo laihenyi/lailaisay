@@ -179,15 +179,20 @@ impl SharedState {
                     (Arc::from(boxed), format!("resident: {}", path.display()))
                 }
                 Err(e) => {
-                    // A Qwen3-ASR file that cannot start (build without `qwen`, bad
-                    // download) must not silence dictation: use a Whisper model instead.
-                    let fallback = lailaisay_stt::is_qwen_asr_model(path)
+                    // A transcribe.cpp GGUF file (Qwen3-ASR / Breeze-ASR-25) that cannot
+                    // start must not silence dictation: use a Whisper model instead.
+                    let fallback = lailaisay_stt::is_transcribe_cpp_model(path)
                         .then(crate::models::whisper_fallback_model)
                         .flatten()
                         .and_then(|fb| open_stt(Some(&fb)).ok().map(|b| (b, fb)));
                     if let Some((boxed, fb)) = fallback {
-                        tracing::warn!(path = %path.display(), "Qwen3-ASR failed ({e}); using Whisper {}", fb.display());
-                        self.stt_warning = format!("Qwen3-ASR 無法載入，已改用 Whisper：{e}");
+                        let label = if lailaisay_stt::is_breeze_asr_gguf_model(path) {
+                            "Breeze-ASR-25"
+                        } else {
+                            "Qwen3-ASR"
+                        };
+                        tracing::warn!(path = %path.display(), "{label} failed ({e}); using Whisper {}", fb.display());
+                        self.stt_warning = format!("{label} 無法載入，已改用 Whisper：{e}");
                         (Arc::from(boxed), format!("resident: {}", fb.display()))
                     } else {
                         tracing::warn!(

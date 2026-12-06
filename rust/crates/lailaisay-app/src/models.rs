@@ -89,6 +89,20 @@ pub const CATALOG: &[CatalogEntry] = &[
         size_hint: "~590 MB",
         min_bytes: 400_000_000,
     },
+    CatalogEntry {
+        id: "breeze-asr-25-q4",
+        filename: "Breeze-ASR-25-Q4_K_M.gguf",
+        label: "Breeze-ASR-25 Q4 · 台灣華語／中英夾雜",
+        size_hint: "~1.0 GB",
+        min_bytes: 800_000_000,
+    },
+    CatalogEntry {
+        id: "breeze-asr-25-q8",
+        filename: "Breeze-ASR-25-Q8_0.gguf",
+        label: "Breeze-ASR-25 Q8 · 台灣華語高精度",
+        size_hint: "~1.7 GB",
+        min_bytes: 1_400_000_000,
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,10 +128,11 @@ pub struct FoundModel {
     pub source: ModelSource,
 }
 
-/// Catalog entries this build can actually run (no Qwen3-ASR without `qwen`/macOS).
+/// Catalog entries this build can actually run (no Qwen3-ASR / Breeze-ASR-25 without `qwen`/macOS).
 pub fn visible_catalog() -> impl Iterator<Item = &'static CatalogEntry> {
     CATALOG.iter().filter(|e| {
-        lailaisay_stt::qwen_supported() || !lailaisay_stt::is_qwen_asr_model(Path::new(e.filename))
+        lailaisay_stt::transcribe_cpp_supported()
+            || !lailaisay_stt::is_transcribe_cpp_model(Path::new(e.filename))
     })
 }
 
@@ -149,6 +164,9 @@ pub fn catalog_url(entry: &CatalogEntry) -> String {
     if let Some(url) = qwen_catalog_url(entry) {
         return url;
     }
+    if let Some(url) = breeze_catalog_url(entry) {
+        return url;
+    }
     let base = std::env::var("TOK_WHISPER_MODEL_BASE_URL")
         .ok()
         .filter(|s| !s.is_empty())
@@ -164,6 +182,17 @@ fn qwen_catalog_url(entry: &CatalogEntry) -> Option<String> {
     let size = if entry.filename.contains("0.6B") { "0.6B" } else { "1.7B" };
     Some(format!(
         "https://huggingface.co/handy-computer/Qwen3-ASR-{size}-gguf/resolve/main/{}",
+        entry.filename
+    ))
+}
+
+/// MediaTek Research Breeze-ASR-25 GGUF conversions live in handy-computer's repo.
+fn breeze_catalog_url(entry: &CatalogEntry) -> Option<String> {
+    if !lailaisay_stt::is_breeze_asr_gguf_model(Path::new(entry.filename)) {
+        return None;
+    }
+    Some(format!(
+        "https://huggingface.co/handy-computer/Breeze-ASR-25-gguf/resolve/main/{}",
         entry.filename
     ))
 }
@@ -225,7 +254,7 @@ pub fn macwhisper_models_dir() -> PathBuf {
 }
 
 fn push_unique(out: &mut Vec<FoundModel>, path: PathBuf, source: ModelSource) {
-    if !lailaisay_stt::qwen_supported() && lailaisay_stt::is_qwen_asr_model(&path) {
+    if !lailaisay_stt::transcribe_cpp_supported() && lailaisay_stt::is_transcribe_cpp_model(&path) {
         return;
     }
     if out.iter().any(|e| e.path == path) {
@@ -290,6 +319,8 @@ pub fn friendly_model_label(model: &FoundModel) -> String {
         "Qwen3-ASR-1.7B-Q8_0.gguf" => "Qwen3-ASR 1.7B Q8",
         "Qwen3-ASR-0.6B-Q8_0.gguf" => "Qwen3-ASR 0.6B Q8 · 最快",
         "Qwen3-ASR-0.6B-Q4_K_M.gguf" => "Qwen3-ASR 0.6B Q4",
+        "Breeze-ASR-25-Q4_K_M.gguf" => "Breeze-ASR-25 Q4 · 台灣華語／中英夾雜",
+        "Breeze-ASR-25-Q8_0.gguf" => "Breeze-ASR-25 Q8 · 台灣華語高精度",
         _ => &name,
     };
     format!("{} ({}){size}", friendly, model.source.tag())
@@ -336,12 +367,12 @@ pub fn resolve_whisper_model(settings: &LailaisaySettings) -> Option<PathBuf> {
     whisper_fallback_model()
 }
 
-/// First local model whisper.cpp can load (Qwen3-ASR files are not Whisper weights).
+/// First local model whisper.cpp can load (transcribe.cpp GGUF files are not whisper.cpp weights).
 pub fn whisper_fallback_model() -> Option<PathBuf> {
     list_usable_models()
         .into_iter()
         .map(|m| m.path)
-        .find(|p| !lailaisay_stt::is_qwen_asr_model(p))
+        .find(|p| !lailaisay_stt::is_transcribe_cpp_model(p))
 }
 
 pub fn tiny_model_path() -> PathBuf {
@@ -518,6 +549,7 @@ mod tests {
     fn qwen_catalog_entries_use_their_own_repos_and_never_whisper_urls() {
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut qwen = 0;
+        let mut breeze = 0;
         for entry in CATALOG {
             let url = catalog_url(entry);
             if lailaisay_stt::is_qwen_asr_model(Path::new(entry.filename)) {
@@ -527,11 +559,19 @@ mod tests {
                         && url.ends_with(entry.filename),
                     "{url}"
                 );
+            } else if lailaisay_stt::is_breeze_asr_gguf_model(Path::new(entry.filename)) {
+                breeze += 1;
+                assert!(
+                    url.contains("huggingface.co/handy-computer/Breeze-ASR-25-gguf")
+                        && url.ends_with(entry.filename),
+                    "{url}"
+                );
             } else {
                 assert!(url.contains("ggerganov/whisper.cpp"), "{url}");
             }
         }
         assert_eq!(qwen, 4);
+        assert_eq!(breeze, 2);
     }
 
     #[test]
@@ -728,5 +768,21 @@ mod tests {
         let url = catalog_url(catalog_by_id("small").unwrap());
         assert_eq!(url, "https://example.test/models/ggml-small.bin");
         restore_env("TOK_WHISPER_MODEL_BASE_URL", prev);
+    }
+
+    #[test]
+    fn breeze_catalog_entries_use_breeze_repo_and_respect_feature_gate() {
+        let q4 = catalog_by_id("breeze-asr-25-q4").expect("breeze q4");
+        let q8 = catalog_by_id("breeze-asr-25-q8").expect("breeze q8");
+        assert_eq!(
+            catalog_url(q4),
+            "https://huggingface.co/handy-computer/Breeze-ASR-25-gguf/resolve/main/Breeze-ASR-25-Q4_K_M.gguf"
+        );
+        assert_eq!(
+            catalog_url(q8),
+            "https://huggingface.co/handy-computer/Breeze-ASR-25-gguf/resolve/main/Breeze-ASR-25-Q8_0.gguf"
+        );
+        let visible_has_breeze = visible_catalog().any(|e| e.id == "breeze-asr-25-q4");
+        assert_eq!(visible_has_breeze, lailaisay_stt::transcribe_cpp_supported());
     }
 }
