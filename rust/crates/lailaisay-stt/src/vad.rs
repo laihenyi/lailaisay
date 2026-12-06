@@ -14,7 +14,8 @@ const HOP_SAMPLES: usize = 160; // 10 ms @ 16 kHz
 const PAD_SAMPLES: usize = 4_800; // 300 ms pre/post speech pad
 const MERGE_GAP_SAMPLES: usize = 9_600; // merge pauses < 0.60 s
 const COMPRESSED_GAP_SAMPLES: usize = 4_800; // collapse >= 0.60 s pauses to 0.30 s
-const SHORT_BYPASS_SAMPLES: usize = 16_000; // < 1.0 s bypasses trimming
+const SHORT_BYPASS_SAMPLES: usize = 16_000; // < 1.0 s skips trimming once voiced speech is verified
+const MIN_SPEECH_SAMPLES: usize = 960; // 60 ms minimum voiced burst (rejects key clicks / mic pops)
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpeechSpan {
@@ -71,11 +72,8 @@ pub fn trim_silence_16k(samples: &[f32]) -> VadTrimResult {
         return identity_result(samples, true);
     }
     let stats = pcm_stats(samples, WHISPER_SAMPLE_RATE);
-    if stats.peak < SILENT_PEAK {
+    if stats.peak < SILENT_PEAK || n < FRAME_SAMPLES {
         return identity_result(samples, true);
-    }
-    if n < SHORT_BYPASS_SAMPLES {
-        return identity_result(samples, false);
     }
 
     let mut frame_rms = Vec::new();
@@ -99,15 +97,17 @@ pub fn trim_silence_16k(samples: &[f32]) -> VadTrimResult {
     }
 
     if frame_rms.is_empty() {
-        return identity_result(samples, false);
+        return identity_result(samples, true);
     }
 
     let mut sorted_rms = frame_rms.clone();
     sorted_rms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let p15_idx = ((sorted_rms.len() - 1) as f32 * 0.15).round() as usize;
-    let floor = sorted_rms[p15_idx].clamp(0.002, 0.03);
-    let strong_th = (3.0 * floor).max(0.008);
-    let soft_th = (1.8 * floor).max(0.005);
+    // Cap noise-floor estimate at 0.008 so continuous soft speech cannot raise
+    // the threshold above itself, while ambient room tone stays below threshold.
+    let floor = sorted_rms[p15_idx].clamp(0.0015, 0.008);
+    let strong_th = (3.0 * floor).max(0.010);
+    let soft_th = (1.8 * floor).max(0.006);
 
     let mut raw_ranges: Vec<(usize, usize)> = Vec::new();
     let mut in_speech = false;
@@ -127,9 +127,15 @@ pub fn trim_silence_16k(samples: &[f32]) -> VadTrimResult {
         raw_ranges.push((seg_start, n));
     }
 
+    // Drop brief mechanical key-click / mic-pop transients (< 60 ms).
+    raw_ranges.retain(|&(s, e)| e.saturating_sub(s) >= MIN_SPEECH_SAMPLES);
+
     if raw_ranges.is_empty() {
-        // Safety bypass: buffer had peak >= SILENT_PEAK (soft speech / short digit);
-        // keep untrimmed rather than silently dropping speech.
+        // No sustained speech frames found (hesitation / room noise / key click only).
+        return identity_result(samples, true);
+    }
+    if n < SHORT_BYPASS_SAMPLES {
+        // Short clip with confirmed voiced speech: keep untrimmed.
         return identity_result(samples, false);
     }
 
@@ -302,6 +308,26 @@ mod tests {
         let s_res = trim_silence_16k(&silent);
         assert!(s_res.is_all_silence);
         assert!(s_res.samples.is_empty());
+    }
+
+    #[test]
+    fn hesitation_room_noise_with_key_click_is_flagged_as_all_silence() {
+        // Both short (0.6s) and longer (2.0s) hesitation with room noise (0.003) + 15ms key click (0.08)
+        for total_samples in [9_600usize, 32_000usize] {
+            let mut pcm: Vec<f32> = (0..total_samples)
+                .map(|i| 0.003 * (2.0 * std::f32::consts::PI * 180.0 * (i as f32) / 16_000.0).sin())
+                .collect();
+            // 15ms mechanical key-down click (240 samples)
+            for s in &mut pcm[160..400] {
+                *s = 0.08;
+            }
+            let res = trim_silence_16k(&pcm);
+            assert!(
+                res.is_all_silence,
+                "hesitation clip ({total_samples} samples) with only room noise + key click must be all-silence"
+            );
+            assert!(res.samples.is_empty());
+        }
     }
 
     #[test]

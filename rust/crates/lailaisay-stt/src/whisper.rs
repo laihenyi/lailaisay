@@ -66,6 +66,7 @@ impl Transcriber for WhisperCppTranscriber {
             &TranscribeOptions {
                 language,
                 initial_prompt,
+                user_prompt: None,
                 vocabulary: &[],
                 allow_beam_rescore: false,
             },

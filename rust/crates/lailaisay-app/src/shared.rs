@@ -297,12 +297,17 @@ pub fn spawn_worker(shared: Arc<Mutex<SharedState>>, rx: mpsc::Receiver<Work>) {
                             (g.stt.clone(), g.app_context())
                         };
                         let prompt = whisper_prompt(&ctx);
+                        let user_prompt = {
+                            let s = ctx.settings.voice_recognition_prompt.trim();
+                            (!s.is_empty()).then_some(s)
+                        };
                         let vocab = whisper_vocabulary(&ctx);
                         let lang = whisper_decode_language(&ctx.settings);
                         let instruction = if let Some(stt) = stt {
                             let opts = TranscribeOptions {
                                 language: lang.as_deref(),
                                 initial_prompt: prompt.as_deref(),
+                                user_prompt,
                                 vocabulary: &vocab,
                                 allow_beam_rescore: false,
                             };
@@ -350,6 +355,10 @@ pub fn spawn_worker(shared: Arc<Mutex<SharedState>>, rx: mpsc::Receiver<Work>) {
                             (g.stt.clone(), g.app_context(), g.stt_is_placeholder(), load_ms)
                         };
                         let prompt = whisper_prompt(&ctx);
+                        let user_prompt = {
+                            let s = ctx.settings.voice_recognition_prompt.trim();
+                            (!s.is_empty()).then_some(s)
+                        };
                         let vocab = whisper_vocabulary(&ctx);
                         let lang = whisper_decode_language(&ctx.settings);
                         let stats =
@@ -359,6 +368,7 @@ pub fn spawn_worker(shared: Arc<Mutex<SharedState>>, rx: mpsc::Receiver<Work>) {
                             let opts = TranscribeOptions {
                                 language: lang.as_deref(),
                                 initial_prompt: prompt.as_deref(),
+                                user_prompt,
                                 vocabulary: &vocab,
                                 allow_beam_rescore: ctx.settings.enable_beam_rescore,
                             };
@@ -408,7 +418,9 @@ pub fn spawn_worker(shared: Arc<Mutex<SharedState>>, rx: mpsc::Receiver<Work>) {
                                 );
                             }
                         }
-                        if !should_skip_llm(&transcript.text, ctx.settings.ai_enhancement_mode) {
+                        if lailaisay_core::unusable_whisper_reason(&transcript.text).is_none()
+                            && !should_skip_llm(&transcript.text, ctx.settings.ai_enhancement_mode)
+                        {
                             set_shared_status(&shared, "enhancing");
                         }
                         match run_text_pipeline(&transcript, &ctx, true).await {

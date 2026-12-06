@@ -60,6 +60,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             &lailaisay_stt::TranscribeOptions {
                 language: request.language.as_deref(),
                 initial_prompt: request.prompt.as_deref(),
+                user_prompt: None,
                 vocabulary: &[],
                 allow_beam_rescore: request.allow_beam_rescore.unwrap_or(false),
             },

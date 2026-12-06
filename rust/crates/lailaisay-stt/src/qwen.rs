@@ -72,6 +72,7 @@ impl Transcriber for TranscribeCppTranscriber {
             &TranscribeOptions {
                 language,
                 initial_prompt,
+                user_prompt: None,
                 vocabulary: &[],
                 allow_beam_rescore: false,
             },
@@ -118,13 +119,23 @@ impl Transcriber for TranscribeCppTranscriber {
                 ..Default::default()
             }));
         } else {
-            if let Some(prompt) = initial_prompt.filter(|p| !p.is_empty()) {
+            // Qwen3-ASR puts both `options.vocabulary` and `options.prompt` into its LLM
+            // system message. Never forward Whisper's "會議紀錄… 以下內容可能提及：…" prose
+            // into `options.prompt` (it causes 0.6B/1.7B to echo the whole dictionary on
+            // hesitation/breath!). Only pass explicit user free-text `user_prompt` and
+            // attach space-joined `vocabulary` once at least 0.40s of voiced speech exists.
+            if let Some(prompt) = opts.user_prompt.map(str::trim).filter(|p| !p.is_empty()) {
                 if self.model.supports(Feature::ContextPrompt) {
                     options.prompt = Some(prompt.to_string());
                 }
             }
-            if !opts.vocabulary.is_empty() && self.model.supports(Feature::Vocabulary) {
-                options.vocabulary = opts.vocabulary.to_vec();
+            let voiced_samples: usize = vad.spans.iter().map(|s| s.len()).sum();
+            let min_vocab_samples = (WHISPER_SAMPLE_RATE as usize * 2) / 5; // 0.40s
+            if voiced_samples >= min_vocab_samples
+                && !opts.vocabulary.is_empty()
+                && self.model.supports(Feature::Vocabulary)
+            {
+                options.vocabulary = opts.vocabulary.iter().take(20).cloned().collect();
             }
         }
 

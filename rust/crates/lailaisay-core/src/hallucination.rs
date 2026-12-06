@@ -1,5 +1,7 @@
+use crate::custom_words::{CustomWordDictionary, EntryType};
 use crate::tokens::is_spoken_number_text;
 use regex::Regex;
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 /// Why this Whisper string will paste empty: blank, `[BLANK_AUDIO]`, or
@@ -65,6 +67,13 @@ pub fn is_likely_hallucination(text: &str) -> bool {
         // even when the speaker never said them. Contains-match, any length.
         "字幕製作",
         "字幕制作",
+        // Prompt-echo leakage from Whisper/Qwen initial_prompt wrappers.
+        "以下內容可能提及",
+        "以下内容可能提及",
+        "the following may mention",
+        "會議紀錄。編號 1 2 3",
+        "会议纪录。编号 1 2 3",
+        "the numbers are zero one two",
     ];
     for pattern in LONG_PATTERNS {
         if normalized.contains(pattern) {
@@ -171,13 +180,114 @@ pub fn is_likely_hallucination(text: &str) -> bool {
     false
 }
 
+/// Strip echoed STT prompt wrappers (`以下內容可能提及：…`, `The following may mention: …`,
+/// and built-in Whisper digit-bias sentences) while leaving any preceding real speech intact.
+pub fn strip_prompt_echo(text: &str) -> String {
+    if text.trim().is_empty() {
+        return text.to_string();
+    }
+    static DIGIT_RE: OnceLock<Regex> = OnceLock::new();
+    let digit_re = DIGIT_RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?:會議紀錄|会议纪录)[。.\s]*",
+            r"(?:編號|编号)\s*1\s*2\s*3\s*4\s*5\s*6\s*7\s*8\s*9\s*10",
+            r"(?:[，,\s]*(?:以及)?零一二三四五六七八九十)?[。.]?",
+            r"|(?i)The numbers are zero one two three four five six seven eight nine ten,\s*0 1 2 3 4 5 6 7 8 9 10\.?",
+        ))
+        .expect("digit prompt echo regex")
+    });
+    let mut s = digit_re.replace_all(text, "").into_owned();
+
+    static MENTION_RE: OnceLock<Regex> = OnceLock::new();
+    let mention_re = MENTION_RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?:以下內容可能提及|以下内容可能提及)\s*[：:][^。！？!\n]*[。！？!]?",
+            r"|(?i)The following may mention\s*:[^.!?\n]*[.!?]?",
+        ))
+        .expect("mention prompt echo regex")
+    });
+    s = mention_re.replace_all(&s, "").into_owned();
+    s.trim().to_string()
+}
+
+/// True when `text` is a bare whole-dictionary dump echoed by an autoregressive
+/// ASR decoder (e.g. `踏青、踏踏青、郊遊、語速` or space-joined vocabulary terms)
+/// or a verbatim echo of the user's custom `voice_recognition_prompt`.
+pub fn is_dictionary_dump(
+    text: &str,
+    dictionary: &CustomWordDictionary,
+    user_prompt: &str,
+) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let up = user_prompt.trim();
+    if up.chars().count() >= 6 && trimmed == up {
+        return true;
+    }
+    if !dictionary.is_enabled || dictionary.entries.is_empty() {
+        return false;
+    }
+
+    let mut terms: Vec<&str> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for entry in &dictionary.entries {
+        if !entry.is_enabled {
+            continue;
+        }
+        let term = match entry.entry_type {
+            EntryType::Prompt => entry.original.trim(),
+            EntryType::Replacement => entry.replacement.trim(),
+        };
+        if term.chars().count() >= 2 && seen.insert(term) {
+            terms.push(term);
+        }
+    }
+    if terms.len() < 3 {
+        return false;
+    }
+    terms.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()));
+
+    let total_content_chars = trimmed
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .count();
+    if total_content_chars == 0 {
+        return false;
+    }
+
+    let mut remainder = trimmed.to_string();
+    let mut matched_distinct = 0usize;
+    for term in terms {
+        if remainder.contains(term) {
+            matched_distinct += 1;
+            remainder = remainder.replace(term, " ");
+        }
+    }
+    if matched_distinct < 3 {
+        return false;
+    }
+    let leftover_chars = remainder
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .count();
+
+    if leftover_chars == 0 {
+        return true;
+    }
+    matched_distinct >= 5 && (leftover_chars as f32 / total_content_chars as f32) <= 0.10
+}
+
 /// Strip trailing/embedded common thanks hallucinations from an otherwise
 /// useful result (before the pure-hallucination check).
 pub fn strip_common_hallucination_phrases(text: &str) -> String {
     use regex::RegexBuilder;
+    // Strip echoed STT prompt wrappers before other phrase stripping.
+    let mut result = strip_prompt_echo(text);
     // Watching outros first so "Thank you" / "謝謝" / "感謝" do not
     // slice through "thank you for watching" / "謝謝收看" / "感謝收看".
-    let mut result = strip_watching_watermarks(text);
+    result = strip_watching_watermarks(&result);
     // Longer phrases first so "Thank you." wins over "Thank you".
     for phrase in [
         "Thank you.",
@@ -558,5 +668,36 @@ mod tests {
     fn watching_only_after_strip_is_hallucination() {
         let stripped = strip_common_hallucination_phrases("觀看！");
         assert!(is_likely_hallucination(stripped.trim()));
+    }
+
+    #[test]
+    fn strips_prompt_echo_and_detects_bare_dictionary_dumps() {
+        let leaked = "以下內容可能提及：踏青、踏踏青、郊遊、語速、吟詩、曬傷、中暑、疑是地上霜、思故鄉、舉頭望明月、吟詩一首、7個習慣、5分鐘會議規畫表、6大關鍵要素、執行力的4個修練、第3選擇、階段2、1號營地、7分鐘小型會議、主動積極、以終為始。";
+        assert!(is_likely_hallucination(leaked));
+        assert_eq!(strip_prompt_echo(leaked), "");
+        assert_eq!(
+            strip_prompt_echo("以下内容可能提及：踏青、踏踏青、郊游。"),
+            ""
+        );
+        assert_eq!(
+            strip_prompt_echo("我們今天先討論進度。以下內容可能提及：踏青、踏踏青、郊遊。"),
+            "我們今天先討論進度。"
+        );
+
+        let mut dict = CustomWordDictionary::default();
+        for w in ["踏青", "踏踏青", "郊遊", "語速", "燈塔學校", "當責", "7個習慣"] {
+            dict.add_entry(crate::custom_words::CustomWordEntry::prompt(w));
+        }
+        assert!(is_dictionary_dump("踏青、踏踏青、郊遊、語速", &dict, ""));
+        assert!(is_dictionary_dump("踏青 踏踏青 郊遊 語速", &dict, ""));
+        assert!(
+            !is_dictionary_dump(
+                "我們今天在燈塔學校開會，討論當責文化與7個習慣的行動方案。",
+                &dict,
+                ""
+            ),
+            "legitimate sentence containing multiple dictionary terms must NOT be dropped"
+        );
+        assert!(!is_dictionary_dump("燈塔學校", &dict, ""));
     }
 }

@@ -92,6 +92,7 @@ impl Transcriber for ProcessTranscriber {
             &crate::TranscribeOptions {
                 language,
                 initial_prompt,
+                user_prompt: None,
                 vocabulary: &[],
                 allow_beam_rescore: false,
             },
@@ -279,6 +280,7 @@ done"#;
                 &crate::TranscribeOptions {
                     language: Some("zh"),
                     initial_prompt: None,
+                    user_prompt: None,
                     vocabulary: &[],
                     allow_beam_rescore: true,
                 },

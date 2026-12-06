@@ -3,7 +3,10 @@ use crate::custom_words::{
     estimate_whisper_tokens, AppliedReplacement, CustomWordDictionary, VocabSelectionContext,
     WHISPER_PROMPT_TOKEN_BUDGET,
 };
-use crate::hallucination::{is_likely_hallucination, strip_common_hallucination_phrases};
+use crate::hallucination::{
+    is_dictionary_dump, is_likely_hallucination, strip_common_hallucination_phrases,
+    strip_prompt_echo,
+};
 use crate::output_language_command::apply_spoken_translate_command;
 use crate::phonetic::{PhoneticGlossary, PhoneticMatcher};
 use crate::punctuation::{
@@ -76,6 +79,7 @@ pub fn post_process_traced(
     };
 
     text = clean_whisper_tokens(&text);
+    text = strip_prompt_echo(&text);
     if text.is_empty() {
         return (text, Vec::new());
     }
@@ -124,8 +128,10 @@ pub fn post_process_traced(
         text = arabicize_spoken_number_text(&text);
     }
     let trimmed = text.trim().to_string();
-    if is_likely_hallucination(&trimmed) {
-        (String::new(), applied)
+    if is_likely_hallucination(&trimmed)
+        || is_dictionary_dump(&trimmed, opts.dictionary, &settings.voice_recognition_prompt)
+    {
+        (String::new(), Vec::new())
     } else {
         (trimmed, applied)
     }

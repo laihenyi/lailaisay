@@ -44,7 +44,8 @@ pub use eval::{
     RegressionResult, SampleEval, SampleTiming, TagMetrics,
 };
 pub use hallucination::{
-    format_unusable_whisper_log, is_likely_hallucination, unusable_whisper_reason,
+    format_unusable_whisper_log, is_dictionary_dump, is_likely_hallucination, strip_prompt_echo,
+    unusable_whisper_reason,
 };
 pub use hotkey::{
     HotKey, HotKeyOutput, HotKeyProcessor, HotKeyState, Key, KeyEvent, Modifier, Modifiers,

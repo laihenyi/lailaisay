@@ -179,7 +179,10 @@ impl Transcript {
 #[derive(Debug, Clone, Default)]
 pub struct TranscribeOptions<'a> {
     pub language: Option<&'a str>,
+    /// Whisper/Breeze previous-text initial prompt (may include digit bias + glossary sentence).
     pub initial_prompt: Option<&'a str>,
+    /// User-written free-text prompt only (no Whisper boilerplate); used by Qwen3-ASR.
+    pub user_prompt: Option<&'a str>,
     pub vocabulary: &'a [String],
     pub allow_beam_rescore: bool,
 }

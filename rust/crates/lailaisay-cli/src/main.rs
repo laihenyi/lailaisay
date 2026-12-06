@@ -362,9 +362,14 @@ async fn run_pipeline(
 
     let started = Instant::now();
     let lang = whisper_decode_language(settings);
+    let user_prompt = {
+        let s = settings.voice_recognition_prompt.trim();
+        (!s.is_empty()).then_some(s)
+    };
     let opts = TranscribeOptions {
         language: lang.as_deref(),
         initial_prompt: prompt.as_deref(),
+        user_prompt,
         vocabulary: &vocab,
         allow_beam_rescore: settings.enable_beam_rescore,
     };
@@ -544,9 +549,14 @@ async fn run_bench(
                 let samples = lailaisay_stt::audio::load_wav_mono16k(&wav)?;
                 let a_secs = samples.len() as f64 / lailaisay_stt::WHISPER_SAMPLE_RATE as f64;
                 let stt_started = Instant::now();
+                let user_prompt = {
+                    let s = settings.voice_recognition_prompt.trim();
+                    (!s.is_empty()).then_some(s)
+                };
                 let opts = TranscribeOptions {
                     language: lang.as_deref(),
                     initial_prompt: prompt.as_deref(),
+                    user_prompt,
                     vocabulary: &vocab_terms,
                     allow_beam_rescore: settings.enable_beam_rescore,
                 };
