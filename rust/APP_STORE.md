@@ -51,7 +51,7 @@ Mac App Store 審核強制要求 App Sandbox。Developer ID 版（`macos/lailais
 | `macos/lailaisay-appstore.entitlements` | ✅ |
 | `macos/lailaisay-appstore.provisionprofile` | ✅ |
 | `Info.plist` `ITSAppUsesNonExemptEncryption = false`、`NSHumanReadableCopyright` | ✅ |
-| `Info.plist` `CFBundleShortVersionString` / `CFBundleVersion` | 目前 1.0 / 1（已上傳）；每次上傳 `CFBundleVersion` 必須遞增，`fastlane mac check_version` 會比對 |
+| `Info.plist` `CFBundleShortVersionString` / `CFBundleVersion` | 目前 `1.3` / `8`（見 §5.0 歷程）；每次上傳 `CFBundleVersion` 必須遞增，`fastlane mac check_version` 會比對 |
 | `scripts/package-macos-app.sh --app-store` | ✅ 建置 → 嵌入 profile → 沙盒簽署 → `productbuild` → `dist/lailaisay.pkg` |
 | `fastlane/Fastfile`（`mac` 平台 lanes） | ✅ |
 | 1024×1024 圖示 | ✅ `AppIcon.icns` 內含；App Store Connect 另需上傳同一張 1024×1024 PNG（無 alpha） |
@@ -122,11 +122,15 @@ rust/fastlane/screenshots/zh-Hant/*.png
 
 上傳前也會展開 `dist/lailaisay.pkg`，比對裡面 `.app` 的 `CFBundleShortVersionString`／`CFBundleVersion` 是否等於目前設定（`macos/Info.plist`）。這是因為 pkg 是在 fastlane 之外打包的，fastlane 原本只確認檔案存在——若改過版本卻忘記重新打包，會把舊產物安靜地送上傳。
 
-改動 Fastfile 的上傳流程後，先跑回歸測試（任何目錄皆可，不連線、不上傳）：
+改動 Fastfile 或狀態腳本後，執行完整離線回歸測試（任何目錄皆可，不連線、不上傳）：
 
 ```bash
-ruby rust/fastlane/tests/upload_verified_test.rb
-# 預期 11/11 passed（沒有 dist/lailaisay.pkg 時 T8/T9/T11 會標成 SKIP）
+./rust/scripts/check_fastlane_tests.sh
+# 依序執行：
+# - upload_verified_test.rb（11/11；無 dist/lailaisay.pkg 時 T8/T9/T11 為 SKIP）
+# - validate_release_test.rb（10/10；驗證 metadata 長度、review notes、releaseType、assert_submission_ready!）
+# - fastfile_drift_test.rb（7/7；與 NBLM2PPTX 5 個共用函式骨架比對）
+# - release_status_test.rb（9/9；release_status.rb 狀態解析）
 ```
 
 測試涵蓋：
@@ -151,15 +155,15 @@ ruby rust/fastlane/tests/fastfile_drift_test.rb
 
 ### 5.4 之後每次更新的標準流程
 
-1. 改碼、測試（`cargo test --workspace --features lailaisay-stt/process-whisper`，並以 `--features appstore` 重跑 app/paste crate 測試）。
-2. 版本號：`macos/Info.plist` 的 `CFBundleShortVersionString` 改為新行銷版本（例 `1.1`），`CFBundleVersion` 遞增（每次上傳都要比 App Store Connect 上最新的大）。
-3. App Store Connect 若沒有該行銷版本的紀錄，`fastlane mac release` 會自動建立；`metadata/*/release_notes.txt` 改成本版新增功能。
-4. `./scripts/package-macos-app.sh --app-store` → `dist/lailaisay.pkg`。
-5. `fastlane mac release`（上傳 pkg + metadata + 截圖；截圖沒變也會重傳）。若截圖重複，用 API 刪除同檔名的重複項後再送審。
-6. 等 build 狀態變 VALID（`asc status --app 6814312066 --platform MAC_OS --watch`，或 API `/v1/builds?filter[app]=6814312066`，通常 1–5 分鐘），再 `fastlane mac submit_review`；送審前可先跑 `asc validate --app 6814312066 --version <版本> --platform MAC_OS` 看缺什麼（見 §5.5）。
-7. 審核通過後因設定為手動發佈，需到 App Store Connect 版本頁按「發佈此版本」、或 `asc versions release --version-id <versionId> --confirm`（§5.5），或改 Fastfile `automatic_release: true`。
-8. 提交 `macos/Info.plist`、metadata 的變更到 git。
-9. **被拒後重送**：修正後 `CFBundleVersion` 遞增、`fastlane mac beta` 上傳新 build；`fastlane mac submit_review` 會選到新 build 但因舊的 review submission 仍在 UNRESOLVED_ISSUES 而失敗，API PATCH `submitted=true` 也回「Version is not ready」。新 build 可用 `asc review submit --app 6814312066 --platform MAC_OS --version <版本> --build-id <buildId> --confirm`（先加 `--dry-run` 預覽；§5.5）一次完成綁定與重送；或手動 API `PATCH /v1/appStoreVersions/{versionId}/relationships/build` 綁定，再到版本頁按「更新審查內容」→「重新提交至 App 審查」（Claude in Chrome 可代操作）。要回覆 Apple 拒審訊息時注意：submission details 頁的「訊息」區**沒有回覆輸入框**（2026-09-27 於被拒與 DEVELOPER_REJECTED 狀態皆確認），回覆內容寫進審查備註（App Review Information）即可，審核員重審時以此為準。
+1. 改碼、測試（`cargo test --workspace --features lailaisay-stt/process-whisper`，以 `--features appstore` 重跑 app/paste crate 測試，並執行 `./scripts/check_fastlane_tests.sh`）。
+2. 版本號：`macos/Info.plist` 的 `CFBundleShortVersionString` 改為新行銷版本（例 `1.3`），`CFBundleVersion` 遞增（每次上傳都要比 App Store Connect 上最新的大），`Cargo.toml` workspace 版本同步更新。
+3. App Store Connect 若沒有該行銷版本的紀錄，`fastlane mac release` 會自動建立；更新 `metadata/*/release_notes.txt`、`description.txt` 與 `review_information/notes.txt`（`Fastfile` 會於上傳前自動驗證 `name`/`subtitle`/`keywords`/`promotional_text`/`description`/`release_notes` 與 review notes ≤4000 字元上限）。
+4. `./scripts/package-macos-app.sh --app-store` → `dist/lailaisay.pkg`；跑 `./scripts/check_fastlane_tests.sh` 確認全部通過無 SKIP。
+5. `fastlane mac release`（檢查版本、驗證 metadata 與 review notes 長度、上傳 pkg + metadata + 截圖，設 `automatic_release: true`）。若僅改文案不傳新 pkg，可跑 `fastlane mac update_metadata`。
+6. 送審：`fastlane mac submit_review` 會自動輪詢等到新 build 狀態變 `VALID`、綁定至該版本、執行 `asc validate` 預檢（與 `fastlane mac validate_release` 相同）、強制設為審核通過後自動發佈（`AFTER_APPROVAL`）並送審（遇 fastlane 舊 submission 卡關時自動 fallback 至 `asc review submit`）。
+7. 送審後跑 `./scripts/release_status.sh` 一次看齊 ASC 線上版、編輯中／送審版、最新 builds 與公開 Mac App Store 狀態。
+8. 提交 `macos/Info.plist`、`Cargo.toml`、`Cargo.lock` 與 metadata 變更到 git，並記錄於 §5.0。
+9. **被拒後重送**：修正後 `CFBundleVersion` 遞增、`fastlane mac beta` 上傳新 build；`fastlane mac submit_review` 或 `asc review submit --app 6814312066 --platform MAC_OS --version <版本> --build-id <buildId> --confirm`（先加 `--dry-run` 預覽；§5.5）一次完成綁定與重送。要回覆 Apple 拒審訊息時注意：submission details 頁的「訊息」區**沒有回覆輸入框**（2026-09-27 於被拒與 DEVELOPER_REJECTED 狀態皆確認），回覆內容寫進審查備註（App Review Information）即可，審核員重審時以此為準。
 
 送審前檢查私有 API：`nm -u dist/lailaisay.app/Contents/MacOS/lailaisay-app | grep -E 'CGS|SLS'` 應為空（`CGShieldingWindowLevel` 是公開 API，可忽略）。升級 eframe/winit 時要重新套用 `vendor/winit` 的修改。
 
@@ -221,10 +225,13 @@ GUI 實測：`open dist/lailaisay.app`，允許麥克風，選模型，按住 �
 
 ```sh
 cd rust
-fastlane mac check_version   # 比對 App Store Connect 最新 build 與 Info.plist CFBundleVersion
-fastlane mac beta            # 上傳到 TestFlight 內部測試
-fastlane mac release         # 上傳 pkg + metadata，不送審
-fastlane mac submit_review   # 送審
+fastlane mac check_version     # 比對 App Store Connect 最新 build 與 Info.plist CFBundleVersion
+fastlane mac beta              # 上傳到 TestFlight 內部測試
+fastlane mac release           # 驗證 metadata/review notes、上傳 pkg + metadata + 截圖（automatic_release: true）
+fastlane mac update_metadata   # 僅更新商店文案與審查備註（不傳 pkg）
+fastlane mac validate_release  # 離線長度檢查 + 遠端 asc validate 預檢
+fastlane mac submit_review     # 等待 build VALID → 綁定 → asc validate → 設定 AFTER_APPROVAL → 送審
+./scripts/release_status.sh    # 一頁總覽 ASC 與公開商店狀態
 ```
 
 不用 fastlane 時，可用 `asc builds upload --app 6814312066 --pkg dist/lailaisay.pkg --version <版本> --build-number <build> --wait`（§5.5，上傳 pkg 尚未實測）、Transporter.app 或：
@@ -263,8 +270,9 @@ xcrun altool --upload-app   -f dist/lailaisay.pkg -t macos \
 實際上傳的文字是 `fastlane/metadata/review_information/notes.txt`（`fastlane mac release` 會一起上傳，Apple 上限 4000 字元；1.2 版 3,165 字元）。2.5.19 要求程式內的每個功能都要在審查備註或商店描述裡說清楚，所以每次改到使用者看得到的功能，先對這張清單，再改那個檔案：
 
 - 選單列 App（`LSUIElement`）、無帳號、免費、無內購、無廣告、無追蹤。
-- 語音只在本機辨識（whisper.cpp／Qwen3-ASR），唯一的網路連線是從 Hugging Face 一次性下載模型檔，音訊與文字不上傳。
+- 語音只在本機辨識（whisper.cpp／Qwen3-ASR／Breeze-ASR-25），唯一的網路連線是從 Hugging Face 一次性下載模型檔，音訊與文字不上傳。
 - 首次使用引導的三步（選模型／開麥克風／試說一句）、可以「稍後再說」、完成前選單列顯示「需要設定」，以及下載進度條。
+- 選單列「修正上一句並學習…」與設定 → 自訂辭典的快速修正卡片、一鍵封鎖與本機語音道場（皆為純本機資料）。
 - 這個建置**沒有**的東西要明講：自動貼上（只複製）、AI 潤稿與任何第三方 AI 服務、選取改寫。
 - 設定頁看得到的每一頁都要對得上商店描述（一般／語音模型／自訂辭典／權限）。
 - 被 `ai_polish_supported()`、`speak_to_edit_supported()` 移除的路徑不能被設定檔重新開啟。

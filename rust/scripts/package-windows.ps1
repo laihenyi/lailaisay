@@ -29,7 +29,7 @@ function Write-AppReadme {
 lailaisay (Windows)
 =============
 
-Hold-to-talk voice input. Notification-area tray: 開啟設定 / 結束 lailaisay.
+Hold-to-talk voice input. Notification-area tray: 開啟設定 / 修正上一句並學習… / 結束 lailaisay.
 Closing Settings hides to the tray when the icon is present.
 
 Run:
@@ -37,6 +37,8 @@ Run:
   .\$BinName
 
 Full local STT: automatic Vulkan GPU detection, then AVX2 CPU, then compatible CPU.
+Includes pure-Rust VAD silence protection, Taiwan-Mandarin phonetic matching, confidence-gated
+beam rescoring, and Quick-Fix correction learning (tray: 修正上一句並學習…).
 The GPU worker is isolated: missing drivers or native GPU failures retry the same audio on CPU.
 
   ./scripts/build-windows.ps1
@@ -154,5 +156,5 @@ if ($Zip) {
 
 Write-Host ""
 Write-Host "Run: $(Join-Path $OutDir $exeName)"
-Write-Host "Tray: 開啟設定 / 結束 lailaisay. Close Settings hides to the tray."
+Write-Host "Tray: 開啟設定 / 修正上一句並學習… / 結束 lailaisay. Close Settings hides to the tray."
 Write-Host "Hold Win+Shift+Space to dictate (SendInput Ctrl+V)."

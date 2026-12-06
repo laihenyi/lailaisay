@@ -1,8 +1,9 @@
-1.2 turns the first launch into a three-step setup: choose a speech model → allow the microphone → dictate one sentence.
+1.3 brings major Traditional Chinese accuracy upgrades and an on-device continuous learning loop:
 
-• The setup window opens by itself on first launch and hands you back to the menu bar when it is done; 稍後再說 (set up later) postpones it, and it returns on the next launch
-• Model downloads now show a progress bar with bytes transferred and percent complete
-• If a model fails to load, the reason is shown in the window; with no network you can pick a model already on your Mac
-• Until setup is complete, the menu bar title says 需要設定 (setup needed)
+• Zero-loss capture & adaptive VAD: starts recording on key-down with a 150 ms tail hangover so opening/ending syllables are not clipped, while filtering silence, hesitation breaths and key clicks to prevent phantom prompt dumps
+• Taiwan-Mandarin phonetic & heteronym engine: confidence-gated phonetic matching and dynamic Top-K contextual vocabulary biasing improve proper nouns while protecting meaning-bearing homophones
+• Quick-Fix & Learn: edit the last transcript directly from the menu bar or Dictionary pane to update the clipboard and teach your dictionary immediately; includes Prompt / Replacement / Learned badges and one-click Block to suppress unwanted rules
+• Expanded local models & Whisper rescoring: keeps fast Qwen3-ASR as the recommended default, adds optional Breeze-ASR-25 (Taiwan Mandarin / code-switching, downloaded from Hugging Face), and adds confidence-gated Beam Search rescoring for Whisper
+• Optional local Voice Dojo: generates targeted practice prompts from your custom terms and frequent corrections
 
-No new permissions and no new connections in this update. Speech recognition still runs entirely on your Mac; the only network connection remains downloading model files from Hugging Face.
+No new permissions and no third-party AI connections in this update. Speech recognition and dictionary learning run entirely on your Mac; the only network connection remains downloading speech model files from Hugging Face.

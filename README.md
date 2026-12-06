@@ -1,42 +1,79 @@
 # lailaisay
 
-Press-and-hold a hotkey to transcribe your voice and paste the result wherever you're typing.
+**按住說話，鬆手即輸入。** 本機離線語音辨識、台灣繁體中文最佳化、越用越懂你的個人化學習語音輸入工具。
 
-**lailaisay** (`com.yikai.lailaisay`) is a macOS menu-bar and Windows system-tray voice input app written in **Rust** (egui + whisper.cpp). It is a separate product from [Hex](https://github.com/kitlangton/Hex). Hex is MIT-licensed (Copyright (c) 2025 Kit Langton); this repository keeps that license and adds copyright for lailaisay modifications. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Press-and-hold a hotkey to transcribe your voice locally and paste the result wherever you're typing — built in **Rust** (egui + whisper.cpp + transcribe.cpp) for macOS and Windows.
 
-## Release preparation
+> **lailaisay** (`com.yikai.lailaisay`) is a separate product from [Hex](https://github.com/kitlangton/Hex). Hex is MIT-licensed (Copyright (c) 2025 Kit Langton); this repository keeps that license and adds copyright for lailaisay modifications. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
-`main` is the single maintained branch. See [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) for the validated baseline and remaining release checks. Windows users can use the standard per-user installer described in [rust/WINDOWS.md](rust/WINDOWS.md).
+## 核心特色（v1.3）
 
-## Build (macOS)
+- **完全本機語音辨識**：錄音與文字辨識在你的電腦上完成，不需要帳號，無追蹤或分析。
+- **多引擎與模型自由切換**：
+  - **Qwen3-ASR（1.7B Q4 / 0.6B Q8，macOS 推薦預設）**：速度快、台灣中文與中英夾雜表現優秀，透過 `transcribe.cpp` + Metal 在本機運行。
+  - **Breeze-ASR-25（MediaTek Research，Apache 2.0，macOS 選用）**：針對台灣華語與中英混講微調的 GGUF 模型。
+  - **Whisper（tiny / base / small / medium / large-v3 / large-v3-turbo）**：跨平台通用；macOS 使用 Metal，Windows 自動偵測 Vulkan GPU 並在需要時無縫回退至 AVX2 / CPU。
+- **靜音防護與高精準音訊管線**：前置緩衝防吃字、尾音保留、純 Rust 語音活動偵測（VAD）避免按鍵停頓時誤把提示字庫傾倒出來，並支援低信心片段的 Beam Search 二次確認。
+- **越用越準的個人化學習迴路**：
+  - **一句快速修正**：辨識完畢後，可從選單列「修正上一句並學習…」或「設定 → 自訂辭典」直接修改錯字；系統自動對齊差異並記憶你的習慣用語，無需手寫複雜規則。
+  - **貼上後自動觀察（macOS 直接下載版，預設開啟）**：貼上後 12 秒內若你在原輸入框手動修改剛貼上的文字，lailaisay 會於本機比對並自動累積修正權重（不啟用於 Mac App Store 沙盒版）。
+  - **一鍵「封鎖」**：不想要的自動替換可一鍵加入封鎖名單，不再誤改。
+  - **台灣腔音近比對與動態詞庫提示**：整合注音／聲韻混淆比對，動態挑選最相關的詞彙提示語音模型。
+  - **個人語音道場（Voice Dojo）與離線微調**：於「自訂辭典」展開練習你常被聽錯的詞彙，亦可選擇僅在本機保存個人練習語料，供進階離線 LoRA 腳本（`rust/scripts/train-personal-asr.py`）使用。
+- **可選 AI 潤稿（僅直接下載版／Windows 版）**：預設關閉；開啟後可搭配本機 Ollama、Groq 或 Google Gemini 進行順稿，並於低信心詞彙提供輔助線索，同時安全地累積高信任度的字詞修正建議。**Mac App Store 版本不含任何 AI 潤稿或第三方 AI 傳輸功能。**
+
+## 快速開始
+
+### macOS
+
+- **Mac App Store 版**：在 Mac App Store 安裝 `lailaisay`。僅需麥克風權限；預設按住 `⌘⇧Space` 說話，放開後自動複製到剪貼簿，按 `⌘V` 貼上。
+- **直接下載版（Developer ID）**：啟動後依「首次使用引導」下載推薦語音模型（預設 `Qwen3-ASR 1.7B Q4`）並授權**麥克風**與**輔助使用**（必要時加上輸入監控），按住熱鍵說話放開即可自動貼入前景視窗。
+
+### Windows
+
+- 執行安裝檔 `lailaisay-Setup-1.3.0.<run>-x64.exe`（不需系統管理員權限，安裝於 `%LOCALAPPDATA%\Programs\lailaisay`），或解壓縮可攜版 ZIP 後執行 `lailaisay-app.exe`。
+- 系統匣提供**開啟設定**、**修正上一句並學習…**與**結束 lailaisay**。預設按住 `Win+Shift+Space` 說話、放開後自動貼上（可在設定改為 `Ctrl+Shift+Space`）。
+- 完整說明見 [`rust/WINDOWS.md`](rust/WINDOWS.md)。
+
+## 從原始碼建置與驗證
+
+`rust/rust-toolchain.toml` 鎖定 Rust stable（1.85+）。
+
+### macOS（Apple Silicon）
 
 ```bash
 cd rust
 ./scripts/mac-smoke.sh
 # expected: 去台南。
 
-cargo run -p lailaisay-cli -- process --text '去台南。'
-cargo run -p lailaisay-app --release --features mic,whisper
+# 執行桌面版（含麥克風、Whisper、Qwen3-ASR / Breeze-ASR-25）
+cargo run -p lailaisay-app --release --features mic,whisper,qwen
+
+# 打包本機 .app
+./scripts/package-macos-app.sh
 ```
 
-Grant **Microphone** and **Accessibility** (or Input Monitoring) when prompted. Tray → Open Settings → pick a ggml model → Save.
-
-- Smoke path: [`rust/MAC_SMOKE.md`](rust/MAC_SMOKE.md)
-- Outside App Store (Developer ID + notarization): [`rust/MAC_SMOKE.md`](rust/MAC_SMOKE.md#outside-app-store-developer-id--notarization) and `rust/scripts/notarize-macos.sh`
-- Windows (tray + hotkey): [`rust/WINDOWS.md`](rust/WINDOWS.md)
-
-`rust/rust-toolchain.toml` pins current stable (1.85+). From the repo root:
+### 離線測試與辨識品質評測（CLI）
 
 ```bash
-cargo +stable test --manifest-path rust/Cargo.toml --workspace
+# 全 workspace 單元測試
+cargo test --manifest-path rust/Cargo.toml --workspace --features lailaisay-stt/process-whisper
+
+# 文字後處理測試
+cargo run --manifest-path rust/Cargo.toml -p lailaisay-cli -- process --text '去台南。'
+
+# 離線 CER / WER 基準測試
+cargo run --manifest-path rust/Cargo.toml -p lailaisay-cli -- bench --dataset rust/crates/lailaisay-core/testdata/bench_zh_tw.jsonl
 ```
 
-## Features
+## 相關文件
 
-- Local STT via whisper.cpp (optional Metal)
-- Post-filters, custom dictionary, zh-TW conversion
-- Optional AI polish: Ollama, Groq, or Gemini
-- Global hotkey + paste into the frontmost app (macOS CGEvent; Windows `WH_KEYBOARD_LL` + SendInput)
+- 隱私權政策（中英對照）：[`PRIVACY.md`](PRIVACY.md)
+- Rust Workspace 與資料目錄說明：[`rust/README.md`](rust/README.md)
+- macOS 建置、Developer ID 公證與實機檢查：[`rust/MAC_SMOKE.md`](rust/MAC_SMOKE.md)
+- Mac App Store 沙盒版與上架流程：[`rust/APP_STORE.md`](rust/APP_STORE.md)
+- Windows 建置、安裝程式與 GPU 回退診斷：[`rust/WINDOWS.md`](rust/WINDOWS.md)
+- 發布檢查清單：[`RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md)
 
 ## License
 

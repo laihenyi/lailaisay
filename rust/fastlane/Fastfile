@@ -7,15 +7,32 @@
 #   - dist/lailaisay.pkg produced by the App Store packaging steps.
 default_platform(:mac)
 
+require "json"
+require "shellwords"
 require "tmpdir"
+
+ENV["FASTLANE_ENABLE_BETA_DELIVER_SYNC_SCREENSHOTS"] ||= "1"
 
 ROOT = File.expand_path("../..", __dir__) # repository root
 KEY_PATH = ENV.fetch("ASC_KEY_PATH", File.join(ROOT, "AuthKey_7AXGRN3B24.p8"))
 KEY_ID = ENV.fetch("ASC_KEY_ID", "7AXGRN3B24")
 ISSUER_ID = ENV.fetch("ASC_ISSUER_ID", "69a6de7f-8267-47e3-e053-5b8c7c11a4d1")
 BUNDLE_ID = "com.yikai.lailaisay"
+ASC_APP_ID = "6814312066"
 PKG_PATH = File.expand_path("../dist/lailaisay.pkg", __dir__)
 PLIST_PATH = File.expand_path("../macos/Info.plist", __dir__)
+REVIEW_INFO_DIR = File.expand_path("metadata/review_information", __dir__)
+
+# App Store Connect 審核說明上限 4000 字元；超過時整批 metadata 被拒收（移植自 PilotApp）。
+REVIEW_NOTES_MAX = 4000
+METADATA_LIMITS = {
+  "name.txt" => 30,
+  "subtitle.txt" => 30,
+  "keywords.txt" => 100,
+  "promotional_text.txt" => 170,
+  "description.txt" => 4000,
+  "release_notes.txt" => 4000
+}.freeze
 
 def marketing_version
   `/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "#{PLIST_PATH}"`.strip
@@ -155,6 +172,159 @@ rescue StandardError => e
   end
 end
 
+# ── 送審前檢查與自動發布保障（移植自 PilotApp_Flutter_Standalone） ──────────
+
+def verify_review_notes!(path = File.join(REVIEW_INFO_DIR, "notes.txt"))
+  return unless File.exist?(path)
+
+  n = File.read(path, encoding: "UTF-8").strip.length
+  return if n <= REVIEW_NOTES_MAX
+
+  UI.user_error!("審核說明 #{path} 有 #{n} 字元，超過 App Store Connect 上限 #{REVIEW_NOTES_MAX}；請先縮短。")
+end
+
+def verify_metadata_lengths!(root = File.expand_path("metadata", __dir__))
+  over = []
+  Dir.glob(File.join(root, "*", "*.txt")).sort.each do |path|
+    limit = File.basename(File.dirname(path)) == "review_information" ? nil : METADATA_LIMITS[File.basename(path)]
+    next unless limit
+
+    n = File.read(path, encoding: "UTF-8").strip.length
+    over << "#{path.delete_prefix("#{root}/")}：#{n} 字元（上限 #{limit}）" if n > limit
+  end
+  UI.user_error!("商店文字超過 App Store 上限，請先縮短：\n  #{over.join("\n  ")}") unless over.empty?
+  verify_review_notes!(File.join(root, "review_information", "notes.txt"))
+end
+
+def asc_app!
+  require "spaceship"
+  Spaceship::ConnectAPI.token = Spaceship::ConnectAPI::Token.create(
+    key_id: KEY_ID, issuer_id: ISSUER_ID, filepath: KEY_PATH
+  )
+  app = Spaceship::ConnectAPI::App.find(BUNDLE_ID)
+  UI.user_error!("ASC 找不到 App #{BUNDLE_ID}") unless app
+  app
+end
+
+def asc_edit_version!(version, app = asc_app!)
+  edit = app.get_edit_app_store_version(platform: Spaceship::ConnectAPI::Platform::MAC_OS)
+  UI.user_error!("ASC 沒有可編輯的 MAC_OS 版本") unless edit
+  UI.user_error!("可編輯版本是 #{edit.version_string}，不是 #{version}") unless edit.version_string == version.to_s
+  edit
+end
+
+# 設定版本的發布方式（AFTER_APPROVAL＝過審後自動發布），並以 ASC 回應核對；沒生效就中止。
+# submit_review 帶 skip_metadata 時 deliver 不會寫入 releaseType，因此必須明確更新並驗證。
+def ensure_release_type!(edit, type)
+  return if edit.release_type == type
+
+  updated = edit.update(attributes: { release_type: type })
+  return UI.message("發布方式：#{edit.release_type} → #{type}") if updated&.release_type == type
+
+  UI.user_error!("發布方式設定沒生效（目前 #{updated&.release_type || edit.release_type}，應為 #{type}），未送審。\n" \
+                 "請到 App Store Connect 版本頁「App Store 版本發布」選「審核通過後自動發布此版本」，再重跑 submit_review。")
+end
+
+def wait_for_valid_asc_build!(build_number, app = asc_app!, attempts: 30, interval: 15)
+  attempts.times do |i|
+    builds = app.get_builds(filter: { "preReleaseVersion.platform" => "MAC_OS" })
+    build = builds.find { |b| b.version.to_s == build_number.to_s }
+    if build && build.processing_state == "VALID"
+      return build
+    elsif build && %w[FAILED INVALID].include?(build.processing_state)
+      UI.user_error!("ASC build #{build_number} 處理失敗（狀態：#{build.processing_state}）")
+    end
+    break if i == attempts - 1
+
+    state = build ? build.processing_state : "尚未出現"
+    UI.message("等待 ASC 處理 build #{build_number}（#{state}，#{i + 1}/#{attempts}），#{interval} 秒後重試…")
+    sleep(interval)
+  end
+  UI.user_error!("等待逾時：build #{build_number} 仍未在 ASC 變成 VALID，請稍後重跑 submit_review。")
+end
+
+def attach_build_to_version!(version, build_number)
+  app = asc_app!
+  edit = asc_edit_version!(version, app)
+  build = wait_for_valid_asc_build!(build_number, app)
+  edit.select_build(build_id: build.id)
+  UI.success("已把 build #{build_number}（#{build.id}）附到 #{version}")
+  build
+end
+
+def asc_validate_report(version)
+  args = ["asc", "validate", "--app", ASC_APP_ID, "--version", version.to_s,
+          "--platform", "MAC_OS", "--output", "json"]
+  raw = `#{args.map { |a| Shellwords.escape(a) }.join(' ')} 2>/dev/null`
+  return nil if raw.strip.empty?
+
+  JSON.parse(raw)
+rescue JSON::ParserError
+  nil
+end
+
+def version_present_in?(raw, version)
+  data = JSON.parse(raw)["data"]
+  return nil unless data.is_a?(Array)
+
+  data.any? { |v| v.dig("attributes", "versionString") == version.to_s }
+rescue JSON::ParserError, TypeError
+  nil
+end
+
+def asc_version_exists?(version)
+  args = ["asc", "versions", "list", "--app", ASC_APP_ID, "--platform", "MAC_OS",
+          "--version", version.to_s, "--output", "json"]
+  version_present_in?(`#{args.map { |a| Shellwords.escape(a) }.join(' ')} 2>/dev/null`, version)
+end
+
+def hint_missing_subtitle(report)
+  locales = report.fetch("checks", [])
+                  .select { |c| c["id"] == "metadata.required.subtitle" }
+                  .map { |c| c["locale"] }.compact.uniq
+  return if locales.empty?
+
+  files = locales.map { |l| "fastlane/metadata/#{l}/subtitle.txt" }.join("、")
+  UI.important("提醒：副標題空白（不擋送審）。要補的話先填 #{files}（各 30 字元內），" \
+               "再執行 fastlane mac update_metadata 上傳，然後才送審。")
+end
+
+def assert_submission_ready!(version)
+  report = asc_validate_report(version)
+  if report.nil? && asc_version_exists?(version) == false
+    UI.user_error!("App Store Connect 上沒有 #{version} 這個 MAC_OS 版本，無法做送審前檢查。\n" \
+                   "請先建立版本：asc versions create --app #{ASC_APP_ID} --platform MAC_OS --version #{version}" \
+                   "（或先跑 fastlane mac release），再重跑。")
+  end
+  if report.nil?
+    UI.user_error!("asc validate 沒有產出可解析的結果（版本 #{version}）。\n" \
+                   "請確認：asc 已安裝、API key 有效、App Store Connect 上有 #{version} 這個版本。")
+  end
+
+  summary = report["summary"] || {}
+  blocking = summary["blocking"].to_i
+  UI.message("送審前檢查 #{version}：blocking=#{blocking} " \
+             "errors=#{summary['errors'].to_i} warnings=#{summary['warnings'].to_i} " \
+             "infos=#{summary['infos'].to_i}")
+
+  report.fetch("checks", []).each do |c|
+    next unless %w[error warning].include?(c["severity"])
+
+    loc = c["locale"] ? " [#{c['locale']}]" : ""
+    UI.important("  #{c['severity']}: #{c['id']}#{loc} — #{c['message']}")
+  end
+  hint_missing_subtitle(report)
+  return if blocking.zero?
+
+  blocking_steps = Array(report.dig("remediation", "steps")).select { |s| s["blocking"] }
+  detail = blocking_steps.each_with_index.map do |s, i|
+    "  #{i + 1}. #{s['checkId']}: #{s['message']}\n     → #{s['remediation']}"
+  end.join("\n")
+
+  UI.user_error!("版本 #{version} 有 #{blocking} 個阻擋送審的問題，先修正再送審：\n" \
+                 "#{detail.empty? ? '  （asc 未提供修正步驟，請到 App Store Connect 檢視）' : detail}")
+end
+
 platform :mac do
   desc "Compare the newest build on App Store Connect with macos/Info.plist CFBundleVersion"
   lane :check_version do
@@ -165,6 +335,31 @@ platform :mac do
       UI.user_error!("CFBundleVersion #{local} is not greater than #{latest}; bump macos/Info.plist")
     end
     UI.success("Version check passed: #{local}")
+  end
+
+  desc "送審前檢查：確認 App Store Connect 上的 MAC_OS 版本沒有阻擋送審的問題"
+  lane :validate_release do |options|
+    version = options[:version] || marketing_version
+    assert_submission_ready!(version)
+    UI.success("✅ 版本 #{version} 沒有阻擋送審的問題")
+  end
+
+  desc "僅上傳 metadata（先檢查各語系欄位與審核說明字數上限）"
+  lane :update_metadata do
+    verify_metadata_lengths!
+    upload_to_app_store(
+      api_key: api_key,
+      platform: "osx",
+      app_version: marketing_version,
+      skip_binary_upload: true,
+      skip_screenshots: true,
+      metadata_path: "./fastlane/metadata",
+      force: true,
+      precheck_include_in_app_purchases: false,
+      run_precheck_before_submit: false,
+      submit_for_review: false,
+      automatic_release: true
+    )
   end
 
   desc "Upload dist/lailaisay.pkg to TestFlight (internal testers)"
@@ -185,6 +380,7 @@ platform :mac do
 
   desc "Upload dist/lailaisay.pkg plus fastlane/metadata to App Store Connect (no review submission)"
   lane :release do
+    verify_metadata_lengths!
     check_version
     UI.user_error!("Missing #{PKG_PATH}") unless File.exist?(PKG_PATH)
     verify_pkg_version!(PKG_PATH)
@@ -202,28 +398,52 @@ platform :mac do
         precheck_include_in_app_purchases: false,
         run_precheck_before_submit: false,
         submit_for_review: false,
-        automatic_release: false
+        automatic_release: true # 過審後自動發布（與 PilotApp 同步，避免 deliver 寫入 MANUAL）
       )
     end
   end
 
-  desc "Submit the uploaded build for review"
-  lane :submit_review do
-    upload_to_app_store(
-      api_key: api_key,
-      platform: "osx",
-      app_version: marketing_version,
-      skip_binary_upload: true,
-      skip_screenshots: true,
-      skip_metadata: true,
-      precheck_include_in_app_purchases: false,
-      run_precheck_before_submit: false,
-      submit_for_review: true,
-      automatic_release: false,
-      submission_information: {
-        add_id_info_uses_idfa: false,
-        export_compliance_uses_encryption: false
-      }
-    )
+  desc "Attach VALID build, validate, ensure AFTER_APPROVAL, and submit for review"
+  lane :submit_review do |options|
+    version = marketing_version
+    build = (options[:build_number] || local_build_number).to_s
+    UI.user_error!("讀不出要送審的 build 號") if build.empty?
+    UI.important("送審 #{version} build #{build}")
+
+    build_obj = attach_build_to_version!(version, build)
+    assert_submission_ready!(version) unless ENV["SKIP_SUBMISSION_CHECK"]
+    # skip_metadata 時 deliver 不會寫 releaseType，必須於送審前設 AFTER_APPROVAL 並核對。
+    ensure_release_type!(asc_edit_version!(version), "AFTER_APPROVAL")
+
+    begin
+      upload_to_app_store(
+        api_key: api_key,
+        platform: "osx",
+        app_version: version,
+        build_number: build,
+        skip_binary_upload: true,
+        skip_screenshots: true,
+        skip_metadata: true,
+        force: true,
+        precheck_include_in_app_purchases: false,
+        run_precheck_before_submit: false,
+        submit_for_review: true,
+        automatic_release: true,
+        submission_information: {
+          add_id_info_uses_idfa: false,
+          export_compliance_uses_encryption: false
+        }
+      )
+    rescue StandardError => e
+      UI.important("fastlane submit_for_review 失敗（#{e.message.lines.first&.strip}），改用 asc review submit 送審…")
+      sh(
+        "asc", "review", "submit",
+        "--app", ASC_APP_ID,
+        "--platform", "MAC_OS",
+        "--version", version,
+        "--build-id", build_obj.id.to_s,
+        "--confirm"
+      )
+    end
   end
 end

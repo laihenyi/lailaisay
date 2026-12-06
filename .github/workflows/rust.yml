@@ -107,6 +107,11 @@ jobs:
           test -x dist/lailaisay.app/Contents/MacOS/lailaisay-app
           grep -q '開啟設定' scripts/package-windows.ps1
           grep -q 'lailaisay-app.exe' scripts/package-windows.ps1
+      - name: Fastlane and release status offline tests
+        run: |
+          ruby fastlane/tests/upload_verified_test.rb
+          ruby fastlane/tests/validate_release_test.rb
+          ruby scripts/tests/release_status_test.rb
 
   macos:
     if: ${{ !inputs.windows_only }}

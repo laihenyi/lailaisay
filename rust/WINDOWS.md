@@ -19,7 +19,7 @@ No API keys.
 | Clipboard `copy_text` | **Works** (`arboard`) |
 | Global hotkey | **Works** — [`WindowsEventTap`](crates/lailaisay-input/src/windows.rs) `SetWindowsHookExW(WH_KEYBOARD_LL)` on a message-pump thread. Hold → start, release → stop. Same [`TapMessage`](crates/lailaisay-input/src/tap.rs) channel as macOS. |
 | Paste into the focused app | **Works** — clipboard + [`SendInput`](crates/lailaisay-paste/src/windows.rs) Ctrl+V (Shift+Insert fallback). HWND restore is best-effort. Copy-only if injection fails. |
-| Tray | **Works** — `tray-icon` notification-area glyph (idle / recording / error) with **開啟設定** / Speak-to-Edit hint / **結束 lailaisay**. Closing Settings **hides to the tray** when the icon is up (same CancelClose idea as macOS). |
+| Tray | **Works** — `tray-icon` notification-area glyph (idle / recording / error) with **開啟設定** / **修正上一句並學習…** / Speak-to-Edit hint / **結束 lailaisay**. Closing Settings **hides to the tray** when the icon is up (same CancelClose idea as macOS). |
 | `lailaisay-app --once` | **Works** (no hook / mic) |
 | `lailaisay-app` (default / `--settings`) | Tray + live hook. Settings opens on first launch or with `--settings`; later launches stay in the tray when minimize-on-launch is on. `--no-tap` is tray only (plus Settings if shown). |
 | Portable folder | [`scripts/package-windows.ps1`](scripts/package-windows.ps1) copies `lailaisay-app.exe`, inference workers + README (optional zip). Standard setup EXE is built from the same payload; auto-start is optional future work. |
@@ -85,6 +85,7 @@ Override with `TOK_CONFIG` / `TOK_MODELS_DIR` as on other OS.
    - **開啟設定** — show the Settings window again after you close or minimize it.
      Close and minimize are hide-to-tray (`settings_visible` false); switching
      to another app must not restore Settings.
+   - **修正上一句並學習…** — jump directly to the Quick-Fix card in Settings → 自訂辭典 to correct the most recent utterance and teach lailaisay your preferred terms.
    - **結束 lailaisay** — quit. Closing the Settings window **does not** quit
      when the tray icon is present.
    - If the tray fails to create, Settings stays visible and closing the
@@ -149,11 +150,11 @@ Build after the full portable package:
 ```powershell
 ./scripts/package-windows-installer.ps1
 # Optional explicit release version (four numeric parts):
-./scripts/package-windows-installer.ps1 -Version 0.1.0.130
+./scripts/package-windows-installer.ps1 -Version 1.3.0.130
 ```
 
 The default installer version uses the workspace version and GitHub run number
-(`0.1.0.<run>`; local builds use `0.1.0.0`). The Traditional Chinese translation is pinned in `windows/Languages`.
+(`1.3.0.<run>`; local builds use `1.3.0.0`). The Traditional Chinese translation is pinned in `windows/Languages`.
 The build requires Inno Setup 6.5+ and the Visual C++ redistributable directory from the build tools. Outputs are
 under `dist/windows/installer`, with a SHA-256 sidecar. The current packaging
 does not perform Authenticode signing; code-signing requires a publisher

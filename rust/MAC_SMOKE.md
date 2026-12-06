@@ -86,6 +86,8 @@ Gatekeeper should accept the stapled app as notarized. Then smoke-test that bund
 - Hold the hotkey while another app (Safari) is frontmost: a floating 「錄音中」 pill appears above other windows and does not steal focus. Release: 「處理中」, then the lamp hides after paste/idle.
 - Restart preserves settings and models; run these checks on the Apple Silicon release bundle.
 - Enable **顯示 Dock 圖示**, quit from the tray, and relaunch. Dock must show the dark rounded square with five gold waveform bars (the AppIcon motif), not a generic letter monogram “e”. Disable the switch and relaunch: menu-bar / accessory only, no Dock tile.
+- Press and hold the hotkey briefly without speaking (hesitation / silence): status returns quietly without dumping prompt vocabulary text.
+- Tray **修正上一句並學習…** jumps to Settings → 自訂辭典 with the Quick-Fix card prefilled; saving a correction adds a weighted rule and「封鎖」suppresses unwanted rules.
 
 ## 首次使用引導（手動，macOS 實機）
 
