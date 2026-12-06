@@ -6,9 +6,11 @@ use std::time::Instant;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use lailaisay_core::{
-    apply_post_llm_terms, custom_words_path, phonetic_glossary_path, post_process, settings_path,
-    whisper_decode_language, whisper_initial_prompt, AiEnhancementMode, CustomWordDictionary,
-    LailaisaySettings, OutputStyle, PhoneticGlossary, PostProcessOptions, TranscriptionSegment,
+    aggregate_report, apply_post_llm_terms, check_regression, custom_words_path,
+    evaluate_sample_against, load_bench_manifest, phonetic_glossary_path, post_process,
+    settings_path, whisper_decode_language, whisper_initial_prompt, AiEnhancementMode,
+    CustomWordDictionary, EvalNormalizeOptions, EvalReport, LailaisaySettings, OutputStyle,
+    PhoneticGlossary, PostProcessOptions, SampleTiming, TranscriptionSegment,
 };
 use lailaisay_enhance::enhance_with_note_vocab;
 use lailaisay_stt::{open_auto, open_backend, BackendKind, Transcriber};
@@ -81,6 +83,41 @@ enum Command {
     Settings {
         #[command(subcommand)]
         action: SettingsCmd,
+    },
+    /// Run an offline CER / WER / latency benchmark over a JSONL or JSON manifest.
+    Bench {
+        /// Path to a JSONL or JSON-array manifest file.
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
+        backend: BackendArg,
+        /// ggml/gguf speech model (or TOK_WHISPER_MODEL).
+        #[arg(long)]
+        model: Option<PathBuf>,
+        /// Also run LLM enhancement and compare against expectedFinal (fallback expectedLocal).
+        #[arg(long)]
+        enhance: bool,
+        /// Skip STT and evaluate rawStt / segments through local post-processing only.
+        #[arg(long)]
+        text_only: bool,
+        /// Override custom dictionary JSON path.
+        #[arg(long)]
+        dictionary: Option<PathBuf>,
+        /// Override phonetic glossary JSON path.
+        #[arg(long)]
+        glossary: Option<PathBuf>,
+        /// Write JSON EvalReport to this file (default: stdout).
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Compare against a previously saved EvalReport JSON baseline.
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+        /// Signed maximum allowed CER delta (e.g. `0.005` allows +0.5%; `-0.005` requires >=0.5% improvement).
+        #[arg(long, allow_hyphen_values = true)]
+        max_cer_regression: Option<f64>,
+        /// Filter cases by tag (repeatable; case matches if it has any listed tag).
+        #[arg(long = "tag")]
+        tags: Vec<String>,
     },
 }
 
@@ -193,6 +230,34 @@ async fn main() -> Result<()> {
                 Ok(())
             }
         },
+        Command::Bench {
+            manifest,
+            backend,
+            model,
+            enhance,
+            text_only,
+            dictionary,
+            glossary,
+            output,
+            baseline,
+            max_cer_regression,
+            tags,
+        } => {
+            run_bench(
+                &manifest,
+                backend,
+                model.as_deref(),
+                enhance,
+                text_only,
+                dictionary.as_deref(),
+                glossary.as_deref(),
+                output.as_deref(),
+                baseline.as_deref(),
+                max_cer_regression,
+                &tags,
+            )
+            .await
+        }
     }
 }
 
@@ -376,6 +441,211 @@ async fn finish_text(
     }
 
     println!("{final_text}");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_bench(
+    manifest_path: &Path,
+    backend_arg: BackendArg,
+    model: Option<&Path>,
+    enhance: bool,
+    text_only: bool,
+    dict_override: Option<&Path>,
+    glossary_override: Option<&Path>,
+    output_path: Option<&Path>,
+    baseline_path: Option<&Path>,
+    max_cer_regression: Option<f64>,
+    filter_tags: &[String],
+) -> Result<()> {
+    let all_cases = load_bench_manifest(manifest_path)
+        .with_context(|| format!("load bench manifest {}", manifest_path.display()))?;
+    let cases: Vec<_> = if filter_tags.is_empty() {
+        all_cases
+    } else {
+        all_cases
+            .into_iter()
+            .filter(|c| c.tags.iter().any(|t| filter_tags.iter().any(|f| f == t)))
+            .collect()
+    };
+
+    let audio_case_count = cases.iter().filter(|c| c.audio_path.is_some()).count();
+    if model.is_some() && !text_only && audio_case_count == 0 {
+        bail!(
+            "--model was supplied without --text-only, but {} has 0 cases with audioPath",
+            manifest_path.display()
+        );
+    }
+
+    let (mut settings, default_dict, default_glossary) = load_context(enhance, None)?;
+    if !enhance {
+        settings.ai_enhancement_mode = AiEnhancementMode::Off;
+    }
+    let dict = match dict_override {
+        Some(p) => CustomWordDictionary::load_path(p)?,
+        None => default_dict,
+    };
+    let glossary = match glossary_override {
+        Some(p) => PhoneticGlossary::load_path(p)?,
+        None => default_glossary,
+    };
+
+    let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let stt = if !text_only && audio_case_count > 0 {
+        Some(open_stt(backend_arg, model, Some(manifest_dir))?)
+    } else {
+        None
+    };
+
+    let norm_opts = EvalNormalizeOptions::default();
+    let lang = whisper_decode_language(&settings);
+    let prompt = whisper_initial_prompt(&settings, Some(&dict.prompt_text()));
+    let mut sample_evals = Vec::with_capacity(cases.len());
+
+    for case in &cases {
+        let total_started = Instant::now();
+        let (raw, segments, audio_secs, stt_ms) = if !text_only {
+            if let Some(rel) = case.audio_path.as_deref() {
+                let wav = {
+                    let p = Path::new(rel);
+                    if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        manifest_dir.join(p)
+                    }
+                };
+                let samples = lailaisay_stt::audio::load_wav_mono16k(&wav)?;
+                let a_secs = samples.len() as f64 / lailaisay_stt::WHISPER_SAMPLE_RATE as f64;
+                let stt_started = Instant::now();
+                let tr = stt
+                    .as_ref()
+                    .expect("stt loaded when audio cases exist")
+                    .transcribe_pcm16k(&samples, lang.as_deref(), prompt.as_deref())?;
+                let ms = stt_started.elapsed().as_secs_f64() * 1000.0;
+                (tr.text, tr.segments, Some(a_secs), Some(ms))
+            } else {
+                let segs: Vec<TranscriptionSegment> = case
+                    .segments
+                    .iter()
+                    .map(|s| TranscriptionSegment::new(s.text.clone(), s.start, s.end))
+                    .collect();
+                (
+                    case.raw_stt.clone().unwrap_or_default(),
+                    segs,
+                    None,
+                    None,
+                )
+            }
+        } else {
+            let segs: Vec<TranscriptionSegment> = case
+                .segments
+                .iter()
+                .map(|s| TranscriptionSegment::new(s.text.clone(), s.start, s.end))
+                .collect();
+            (
+                case.raw_stt.clone().unwrap_or_default(),
+                segs,
+                None,
+                None,
+            )
+        };
+
+        let local_started = Instant::now();
+        let seg_slice = if segments.is_empty() {
+            None
+        } else {
+            Some(segments.as_slice())
+        };
+        let local = post_process(
+            &raw,
+            PostProcessOptions {
+                settings: &settings,
+                dictionary: &dict,
+                glossary: &glossary,
+                segments: seg_slice,
+            },
+        );
+        let local_ms = local_started.elapsed().as_secs_f64() * 1000.0;
+
+        let (actual, enhance_ms) = if enhance {
+            let enh_started = Instant::now();
+            let vocab = dict.polish_vocabulary_block();
+            let out = enhance_with_note_vocab(&local, &settings, OutputStyle::General, vocab.as_deref())
+                .await
+                .map(|o| o.text)
+                .unwrap_or_else(|_| local.clone());
+            let polished = apply_post_llm_terms(&out, &dict, &glossary);
+            (polished, Some(enh_started.elapsed().as_secs_f64() * 1000.0))
+        } else {
+            (local, None)
+        };
+
+        let timing = SampleTiming {
+            audio_secs,
+            stt_ms,
+            local_ms,
+            enhance_ms,
+            total_ms: total_started.elapsed().as_secs_f64() * 1000.0,
+        };
+        let target = case.target_text(enhance);
+        sample_evals.push(evaluate_sample_against(
+            case, target, &actual, timing, &norm_opts,
+        ));
+    }
+
+    let report = aggregate_report(sample_evals, 15);
+    eprintln!(
+        "bench: {} cases | micro_cer={:.4} macro_cer={:.4} punct_cer={:.4} mixed_wer={:.4} exact={:.1}% norm_exact={:.1}% p50={:.2}ms",
+        report.total_cases,
+        report.micro_cer,
+        report.macro_cer,
+        report.micro_punct_cer,
+        report.micro_mixed_wer,
+        report.exact_match_rate * 100.0,
+        report.normalized_exact_rate * 100.0,
+        report.latency.p50_ms,
+    );
+    if let Some(rtf) = report.latency.mean_rtf {
+        eprintln!("bench: mean_rtf={rtf:.3}");
+    }
+    if !report.top_confusions.is_empty() {
+        let pairs: Vec<String> = report
+            .top_confusions
+            .iter()
+            .take(8)
+            .map(|c| format!("{}→{}({})", c.expected, c.actual, c.count))
+            .collect();
+        eprintln!("bench: top_confusions={}", pairs.join(", "));
+    }
+
+    let json = serde_json::to_string_pretty(&report)?;
+    if let Some(path) = output_path {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(path, &json)?;
+        eprintln!("bench: wrote report {}", path.display());
+    } else {
+        println!("{json}");
+    }
+
+    if let Some(base_path) = baseline_path {
+        let base_json = std::fs::read_to_string(base_path)
+            .with_context(|| format!("read baseline {}", base_path.display()))?;
+        let baseline: EvalReport = serde_json::from_str(&base_json)?;
+        let limit = max_cer_regression.unwrap_or(0.0);
+        let reg = check_regression(&report, &baseline, limit);
+        eprintln!(
+            "bench: regression check current={:.4} baseline={:.4} delta={:+.4} max={:+.4} passed={}",
+            reg.current_cer, reg.baseline_cer, reg.delta_cer, reg.max_cer_regression, reg.passed
+        );
+        if !reg.passed {
+            std::process::exit(2);
+        }
+    }
+
     Ok(())
 }
 

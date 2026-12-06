@@ -189,6 +189,16 @@ pub struct LailaisaySettings {
     /// `"enableContextAwareStyle": true` in a settings file is preserved.
     pub enable_context_aware_style: bool,
     pub enable_structured_output: bool,
+    /// Opt-in local personal golden corpus recording (100% local, default OFF).
+    #[serde(default)]
+    pub save_personal_corpus: bool,
+    /// Maximum WAV clips kept in the personal corpus ring (default 500).
+    #[serde(default = "default_corpus_max_clips")]
+    pub personal_corpus_max_clips: u32,
+}
+
+fn default_corpus_max_clips() -> u32 {
+    500
 }
 
 impl Default for LailaisaySettings {
@@ -238,6 +248,8 @@ impl Default for LailaisaySettings {
             resolve_self_corrections: true,
             enable_context_aware_style: false,
             enable_structured_output: false,
+            save_personal_corpus: false,
+            personal_corpus_max_clips: default_corpus_max_clips(),
         }
     }
 }
@@ -936,5 +948,22 @@ mod tests {
             None => std::env::remove_var("TOK_MODELS_DIR"),
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn personal_corpus_settings_default_and_camel_case_roundtrip() {
+        let legacy: LailaisaySettings = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.save_personal_corpus);
+        assert_eq!(legacy.personal_corpus_max_clips, 500);
+
+        let custom: LailaisaySettings = serde_json::from_str(
+            r#"{"savePersonalCorpus":true,"personalCorpusMaxClips":120}"#,
+        )
+        .unwrap();
+        assert!(custom.save_personal_corpus);
+        assert_eq!(custom.personal_corpus_max_clips, 120);
+        let out = serde_json::to_string(&custom).unwrap();
+        assert!(out.contains("savePersonalCorpus"), "{out}");
+        assert!(out.contains("personalCorpusMaxClips"), "{out}");
     }
 }

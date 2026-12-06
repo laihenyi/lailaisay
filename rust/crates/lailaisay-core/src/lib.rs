@@ -6,6 +6,7 @@ pub mod chinese;
 pub mod corrections;
 pub mod custom_words;
 pub mod error;
+pub mod eval;
 pub mod hallucination;
 pub mod hotkey;
 pub mod mishearing;
@@ -28,6 +29,12 @@ pub use custom_words::{
     DictionaryMergeStats, EntrySource, EntryType,
 };
 pub use error::LailaisayError;
+pub use eval::{
+    aggregate_report, check_regression, evaluate_sample, evaluate_sample_against,
+    load_bench_manifest, parse_bench_manifest, tokenize_mixed, BenchCase, BenchSegment,
+    ConfusionPair, EditCounts, EvalNormalizeOptions, EvalReport, EvalToken, LatencySummary,
+    RegressionResult, SampleEval, SampleTiming, TagMetrics,
+};
 pub use hallucination::{
     format_unusable_whisper_log, is_likely_hallucination, unusable_whisper_reason,
 };
@@ -41,7 +48,8 @@ pub use output_language_command::{
 };
 pub use paths::{
     copy_ggml_if_dest_empty, correction_history_path, custom_words_path,
-    migrate_legacy_macos_models, models_dir, phonetic_glossary_path, remapped_legacy_whisper_model,
+    migrate_legacy_macos_models, models_dir, personal_corpus_clips_dir, personal_corpus_dir,
+    personal_corpus_manifest_path, phonetic_glossary_path, remapped_legacy_whisper_model,
     remapped_macwhisper_weak_model, remapped_selected_whisper_model, settings_path,
     windows_app_data_dir_from, LEGACY_MACOS_SUPPORT_NAME, MACOS_BUNDLE_ID, WINDOWS_APP_DIR,
 };

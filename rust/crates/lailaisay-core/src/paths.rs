@@ -91,6 +91,43 @@ pub fn models_dir() -> PathBuf {
     dest
 }
 
+/// Opt-in local personal golden corpus directory (`TOK_CORPUS_DIR` override).
+pub fn personal_corpus_dir() -> PathBuf {
+    if let Ok(p) = std::env::var("TOK_CORPUS_DIR") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    default_personal_corpus_dir()
+}
+
+pub fn personal_corpus_manifest_path() -> PathBuf {
+    personal_corpus_dir().join("manifest.jsonl")
+}
+
+pub fn personal_corpus_clips_dir() -> PathBuf {
+    personal_corpus_dir().join("clips")
+}
+
+fn default_personal_corpus_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        macos_app_support_dir().join("personal_corpus")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_app_data_dir().join("personal_corpus")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        dirs::data_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("tok")
+            .join("personal_corpus")
+    }
+}
+
 fn default_models_dir() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
@@ -556,5 +593,19 @@ mod tests {
 
         restore_env("TOK_MODELS_DIR", prev);
         let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn personal_corpus_dir_honors_tok_corpus_dir_override() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let dest = unique_temp("corpus-dir");
+        let prev = std::env::var_os("TOK_CORPUS_DIR");
+        std::env::set_var("TOK_CORPUS_DIR", &dest);
+
+        assert_eq!(personal_corpus_dir(), dest);
+        assert_eq!(personal_corpus_manifest_path(), dest.join("manifest.jsonl"));
+        assert_eq!(personal_corpus_clips_dir(), dest.join("clips"));
+
+        restore_env("TOK_CORPUS_DIR", prev);
     }
 }

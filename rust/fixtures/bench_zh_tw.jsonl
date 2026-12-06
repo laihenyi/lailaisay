@@ -1,0 +1,33 @@
+# Offline zh-TW dictation benchmark fixture for `lailaisay-cli bench --text-only`.
+# Covers homophones, Taiwan heteronyms, numerals/idioms, fillers, self-corrections,
+# hallucinations, EN/CJK code-switching, and multi-segment pause punctuation.
+{"id":"smoke-tainan","rawStt":"嗯，那個，我們去台北 不是 去台南。Thank you.","expectedLocal":"去台南。","tags":["smoke","filler","self_correction","hallucination"]}
+{"id":"homophone-dangze","rawStt":"我們強調當則的文化","expectedLocal":"我們強調當責的文化","tags":["homophone"]}
+{"id":"homophone-dengta","rawStt":"登塔學校的老師很用心","expectedLocal":"燈塔學校的老師很用心","tags":["homophone"]}
+{"id":"homophone-fuzu","rawStt":"這是一種父足心態","expectedLocal":"這是一種富足心態","tags":["homophone"]}
+{"id":"homophone-qinggan","rawStt":"要持續存入情感帳戶","expectedLocal":"要持續存入情感帳戶","tags":["homophone"]}
+{"id":"homophone-tw-retroflex","rawStt":"今天討論的是主動積及的精神","expectedLocal":"今天討論的是主動積極的精神","tags":["homophone","tw_fuzzy"]}
+{"id":"heteronym-xietiao","rawStt":"請協掉領導人主持會議","expectedLocal":"請協調領導人主持會議","tags":["heteronym"]}
+{"id":"heteronym-chengzhang","rawStt":"重視個人程掌與專業學習","expectedLocal":"重視個人成長與專業學習","tags":["heteronym"]}
+{"id":"heteronym-zhixing","rawStt":"團隊需要建立一致的型動方案","expectedLocal":"團隊需要建立一致的行動方案","tags":["heteronym"]}
+{"id":"simplified-to-tw","rawStt":"我们今天讨论自我领导力教育与七个习惯。","expectedLocal":"我們今天討論自我領導力教育與7個習慣。","tags":["zh_tw","custom_word"]}
+{"id":"custom-word-li","rawStt":"這本書裡面講到第三選擇。","expectedLocal":"這本書裡面講到第3選擇。","tags":["custom_word"]}
+{"id":"custom-word-7habits","rawStt":"七分鐘小型會議與五分鐘會議規畫表","expectedLocal":"7分鐘小型會議與5分鐘會議規畫表","tags":["custom_word","numbers"]}
+{"id":"numbers-list-cn","rawStt":"一、三、五、七、九","expectedLocal":"1、3、5、7、9","tags":["numbers"]}
+{"id":"numbers-seq-cn","rawStt":"一二三四五六七","expectedLocal":"1234567","tags":["numbers"]}
+{"id":"numbers-prose-price","rawStt":"這台機器大概三千六塊","expectedLocal":"這台機器大概3600塊","tags":["numbers"]}
+{"id":"numbers-prose-range","rawStt":"每週大概開會兩到三次","expectedLocal":"每週大概開會2到3次","tags":["numbers"]}
+{"id":"idiom-preserve-wanyi","rawStt":"萬一明天千萬不要忘記帶資料","expectedLocal":"萬一明天千萬不要忘記帶資料","tags":["idiom","numbers"]}
+{"id":"idiom-preserve-yimoyiyang","rawStt":"這兩份報告看起來一模一樣","expectedLocal":"這兩份報告看起來一模一樣","tags":["idiom","numbers"]}
+{"id":"alnum-code-preserve","rawStt":"訂單編號是 B12345 請確認","expectedLocal":"訂單編號是 B12345 請確認","tags":["code_switch","numbers"]}
+{"id":"filler-zh","rawStt":"嗯，那個，就是說，我們明天準時出發。","expectedLocal":"我們明天準時出發。","tags":["filler"]}
+{"id":"filler-en","rawStt":"Um, basically we should deploy the fix today.","expectedLocal":"we should deploy the fix today.","tags":["filler","code_switch"]}
+{"id":"self-corr-zh","rawStt":"我們週五開會 不對，改週四開會。","expectedLocal":"改週四開會。","tags":["self_correction"]}
+{"id":"self-corr-no-false","rawStt":"這個做法應該是可以的。","expectedLocal":"這個做法應該是可以的。","tags":["self_correction"]}
+{"id":"self-corr-en","rawStt":"Send it to Alice, sorry I mean send it to Bob.","expectedLocal":"send it to Bob.","tags":["self_correction","code_switch"]}
+{"id":"hallucination-watch","rawStt":"謝謝觀看！","expectedLocal":"","tags":["hallucination"]}
+{"id":"hallucination-credits","rawStt":"字幕製作：小明","expectedLocal":"","tags":["hallucination"]}
+{"id":"hallucination-blank","rawStt":"[BLANK_AUDIO]","expectedLocal":"","tags":["hallucination"]}
+{"id":"hallucination-preserve-watch","rawStt":"我在觀看這部教學影片。","expectedLocal":"我在觀看這部教學影片。","tags":["hallucination"]}
+{"id":"code-switch-mixed","rawStt":"請用 Claude 檢查 OpenWrt 與 Qwen3 設定。","expectedLocal":"請用 Claude 檢查 OpenWrt 與 Qwen3 設定。","tags":["code_switch"]}
+{"id":"pause-punct-segments","rawStt":"今天天氣很好<|1.00|><|0.00|>我們出去走一走","segments":[{"text":"今天天氣很好<|1.00|>","start":0.0,"end":1.5},{"text":"<|0.00|>","start":1.55,"end":1.6},{"text":"我們出去走一走","start":2.5,"end":4.0}],"expectedLocal":"今天天氣很好。我們出去走一走","tags":["pause_punct"]}
