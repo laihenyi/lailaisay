@@ -6,6 +6,7 @@ pub mod chinese;
 pub mod corrections;
 pub mod custom_words;
 pub mod diff_align;
+pub mod dojo;
 pub mod error;
 pub mod eval;
 pub mod hallucination;
@@ -34,6 +35,7 @@ pub use custom_words::{
     WHISPER_PROMPT_TOKEN_BUDGET,
 };
 pub use diff_align::{extract_aligned_hunks, AlignedHunk};
+pub use dojo::{generate_dojo_prompts, DojoCategory, DojoPrompt};
 pub use error::LailaisayError;
 pub use eval::{
     aggregate_report, check_regression, evaluate_sample, evaluate_sample_against,

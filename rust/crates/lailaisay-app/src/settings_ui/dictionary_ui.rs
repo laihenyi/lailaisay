@@ -3,7 +3,10 @@
 //! Child of `settings_ui` so it reuses the window's private chrome helpers
 //! (`pane_heading`, `switch_row`, `note`, `danger_note`, `secondary_button`, …).
 
-use lailaisay_core::{extract_aligned_hunks, is_likely_mishearing, EntrySource, EntryType};
+use lailaisay_core::{
+    extract_aligned_hunks, generate_dojo_prompts, is_likely_mishearing, CorrectionStore,
+    DojoCategory, EntrySource, EntryType,
+};
 
 use super::*;
 
@@ -33,6 +36,8 @@ impl SettingsForm {
 
         ui.add_space(4.0);
         action = merge_action(action, self.show_quick_fix_card(ui, last_final));
+        ui.add_space(4.0);
+        self.show_voice_dojo_section(ui);
         ui.add_space(4.0);
 
         let file_tools = egui::CollapsingHeader::new("匯入、匯出與檔案位置")
@@ -333,6 +338,51 @@ impl SettingsForm {
             });
         });
         action
+    }
+
+    fn show_voice_dojo_section(&mut self, ui: &mut Ui) {
+        egui::CollapsingHeader::new("個人語音練習（選用・本機語料收集）")
+            .id_salt("dictionary_voice_dojo")
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                note(
+                    ui,
+                    "開啟「儲存本機修正語料」後，按住熱鍵朗讀下方練習句並於卡片確認，即可在本機累積專屬語音語料（100% 不上傳）。",
+                );
+                let store = CorrectionStore::load_default();
+                let prompts = generate_dojo_prompts(&store, &self.dictionary, 5);
+                ui.add_space(4.0);
+                for prompt in &prompts {
+                    let badge_color = match prompt.category {
+                        DojoCategory::FrequentCorrection => WARN,
+                        DojoCategory::CustomVocabulary => Color32::from_rgb(104, 178, 255),
+                        DojoCategory::ZhTwPhonetic => SUCCESS,
+                        DojoCategory::MixedCodeSwitch => Color32::from_rgb(185, 192, 202),
+                    };
+                    Frame::new()
+                        .fill(GLASS_FILL)
+                        .stroke(Stroke::new(1.0_f32, BORDER))
+                        .corner_radius(CornerRadius::same(ROUND_CTL as u8))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                paint_rule_badge(ui, prompt.category.zh_label(), badge_color);
+                                ui.label(egui::RichText::new(&prompt.note).size(11.0).color(MUTED));
+                            });
+                            ui.add_space(2.0);
+                            ui.label(egui::RichText::new(&prompt.sentence).size(13.0).color(FG));
+                        });
+                    ui.add_space(4.0);
+                }
+                #[cfg(not(feature = "appstore"))]
+                {
+                    note(
+                        ui,
+                        "離線微調（需至少 30–100 句本機語料）：python3 rust/scripts/train-personal-asr.py --general-manifest <真實音檔.jsonl>",
+                    );
+                }
+            });
     }
 }
 
