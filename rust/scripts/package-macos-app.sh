@@ -297,9 +297,21 @@ else
     # transcribe.cpp is linked as shared libraries (a static copy would collide with
     # whisper.cpp's ggml). Ship the newest build's dylibs next to the binary.
     QWEN_LIB=""
-    for d in $(ls -td "$RELEASE_DIR"/build/transcribe-cpp-sys-*/out/lib 2>/dev/null); do
-      if ls "$d"/libtranscribe.*.dylib >/dev/null 2>&1; then QWEN_LIB="$d"; break; fi
-    done
+    while read -r rp; do
+      if [[ -n "$rp" && -d "$rp" ]] && ls "$rp"/libtranscribe*.dylib >/dev/null 2>&1; then
+        QWEN_LIB="$rp"
+        break
+      fi
+    done < <(otool -l "$MACOS/lailaisay-app" | awk '/LC_RPATH/{f=1} f&&/path /{print $2; f=0}' | grep -v '^@' || true)
+    if [[ -z "$QWEN_LIB" ]]; then
+      for d in $(ls -td "$RELEASE_DIR"/build/transcribe-cpp-sys-*/out/lib* "$RELEASE_DIR"/build/transcribe-cpp-sys/*/out/lib* 2>/dev/null || true); do
+        if ls "$d"/libtranscribe*.dylib >/dev/null 2>&1; then QWEN_LIB="$d"; break; fi
+      done
+    fi
+    if [[ -z "$QWEN_LIB" ]]; then
+      first_dylib="$(find "$ROOT/target" -path '*transcribe-cpp-sys*' -name 'libtranscribe*.dylib' 2>/dev/null | head -n 1 || true)"
+      if [[ -n "$first_dylib" ]]; then QWEN_LIB="$(dirname "$first_dylib")"; fi
+    fi
     if [[ -z "$QWEN_LIB" ]]; then
       echo "qwen feature is on but no transcribe.cpp dylibs were found under $RELEASE_DIR/build" >&2
       exit 1
@@ -309,10 +321,9 @@ else
     cp -a "$QWEN_LIB"/lib*.dylib "$FW"/
     echo "Embedded transcribe.cpp libraries from $QWEN_LIB → $FW"
     # Drop the build-tree rpath; the bundle resolves via @executable_path/../Frameworks.
-    otool -l "$MACOS/lailaisay-app" | awk '/LC_RPATH/{f=1} f&&/path /{print $2; f=0}' |
-      grep -v '^@' | while read -r rp; do
-        install_name_tool -delete_rpath "$rp" "$MACOS/lailaisay-app"
-      done
+    while read -r rp; do
+      [[ -n "$rp" ]] && install_name_tool -delete_rpath "$rp" "$MACOS/lailaisay-app"
+    done < <(otool -l "$MACOS/lailaisay-app" | awk '/LC_RPATH/{f=1} f&&/path /{print $2; f=0}' | grep -v '^@' || true)
   fi
   if [[ -n "$CARGO_TARGET" ]]; then
     echo "cargo target: $CARGO_TARGET"

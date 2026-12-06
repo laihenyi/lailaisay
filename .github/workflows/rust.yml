@@ -218,7 +218,8 @@ jobs:
       - name: Verify portable Whisper configuration
         shell: pwsh
         run: |
-          $caches = Get-ChildItem target/release/build/whisper-rs-sys-*/out/build/CMakeCache.txt
+          $caches = Get-ChildItem -Path target -Recurse -Filter CMakeCache.txt -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -notmatch 'windows-(avx2|vulkan)' -and $_.FullName -match 'whisper-rs-sys([\\/]|-).*[\\/]out[\\/]build[\\/]CMakeCache\.txt$' }
           if (-not $caches) { throw "Whisper CMake cache missing" }
           foreach ($cache in $caches) {
             foreach ($flag in @("NATIVE", "AVX", "AVX2", "AVX512", "FMA", "F16C")) {
@@ -230,7 +231,8 @@ jobs:
       - name: Verify AVX2 worker configuration
         shell: pwsh
         run: |
-          $caches = Get-ChildItem target/windows-avx2/release/build/whisper-rs-sys-*/out/build/CMakeCache.txt
+          $caches = Get-ChildItem -Path target/windows-avx2 -Recurse -Filter CMakeCache.txt -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match 'whisper-rs-sys([\\/]|-).*[\\/]out[\\/]build[\\/]CMakeCache\.txt$' }
           if (-not $caches) { throw "AVX2 cache missing" }
           foreach ($cache in $caches) {
             foreach ($flag in @("AVX", "AVX2", "FMA", "F16C")) {

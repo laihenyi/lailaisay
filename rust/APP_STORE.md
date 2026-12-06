@@ -115,6 +115,7 @@ rust/fastlane/screenshots/zh-Hant/*.png
 
 | 2026-10-19 | 1.2 (7) | 首次使用引導上架送審。`macos/Info.plist` 1.2／build 7；`./scripts/package-macos-app.sh --app-store` 產 pkg（22.8 MB，App Store 簽章）；`fastlane mac release` 上傳 pkg＋metadata＋截圖（metadata 步驟自動建立 1.2 版本紀錄）；build 7 約 2 分鐘 `VALID`；`asc validate --version 1.2` 只剩「no build attached」一條阻擋；`asc review submit --build-id 45ccdb9a-67a8-4a90-9fca-c19e73368aa8 --confirm` 綁定並送審，submission `e139d4ed-f5bd-45f7-a7d9-168deba90c7b`（2026-10-19 14:59 UTC），狀態 `WAITING_FOR_REVIEW`。審查備註回讀 3,164 字元、含 1.2 段與「no third-party AI service」聲明。釋出方式仍為手動 |
 | 2026-10-23 | 1.2 (7) | **已上架**：ASC API `appStoreVersions` 1.2 為 `READY_FOR_SALE`、已綁 build 7（`45ccdb9a-67a8-4a90-9fca-c19e73368aa8`）；公開商店（iTunes lookup `id6814312066`）`version=1.2`、`currentVersionReleaseDate=2026-10-22T22:54Z`（台北 10-23 06:54）。手動發佈已完成 |
+| 2026-12-06 | 1.3 (9) | 本機語音辨識升級（零損耗預收音、自適應 VAD 防靜音吐詞庫、台灣華語音素與動態詞庫偏置、選用 Breeze-ASR-25、修正上一句並學習、選單列事件驅動低耗電待機）與上架流程強化（移植 PilotApp 的字數上限檢查、`asc validate` 預檢、強制 `AFTER_APPROVAL` 自動發佈與 `release_status.sh`）。build 8 上傳後送審前補入選單列待機 CPU 修正升為 build 9（`70449b24-385f-4773-aa5c-b205d4f28e3c`），處理 `VALID`；`fastlane mac submit_review` 自動綁定、預檢（0 blocking/error/warning）並送審，submission `e7fe08ce-e58c-44f1-b8b8-560fb63da826`（2026-12-06 15:53 UTC），狀態 `WAITING_FOR_REVIEW`、發佈方式 `AFTER_APPROVAL` |
 
 ### 5.3.1 上傳誤報、pkg 版本比對與 Fastfile 回歸測試
 
