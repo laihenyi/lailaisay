@@ -366,7 +366,7 @@ async fn run_pipeline(
         language: lang.as_deref(),
         initial_prompt: prompt.as_deref(),
         vocabulary: &vocab,
-        allow_beam_rescore: false,
+        allow_beam_rescore: settings.enable_beam_rescore,
     };
     let transcript = if let Some(path) = wav {
         eprintln!("transcribing {} …", path.display());
@@ -548,7 +548,7 @@ async fn run_bench(
                     language: lang.as_deref(),
                     initial_prompt: prompt.as_deref(),
                     vocabulary: &vocab_terms,
-                    allow_beam_rescore: false,
+                    allow_beam_rescore: settings.enable_beam_rescore,
                 };
                 let tr = stt
                     .as_ref()

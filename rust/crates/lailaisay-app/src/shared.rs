@@ -360,7 +360,7 @@ pub fn spawn_worker(shared: Arc<Mutex<SharedState>>, rx: mpsc::Receiver<Work>) {
                                 language: lang.as_deref(),
                                 initial_prompt: prompt.as_deref(),
                                 vocabulary: &vocab,
-                                allow_beam_rescore: false,
+                                allow_beam_rescore: ctx.settings.enable_beam_rescore,
                             };
                             match stt.transcribe_pcm16k_with(&pcm, &opts) {
                                 Ok(t) => t,

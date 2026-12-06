@@ -198,6 +198,9 @@ pub struct LailaisaySettings {
     /// Non-App-Store macOS only: observe post-paste AX edits for 12s to learn corrections.
     #[serde(default = "default_true_setting")]
     pub observe_post_paste_corrections: bool,
+    /// Confidence-gated second-pass Whisper Beam Search (`beam_size = 5`) on short low-conf clips.
+    #[serde(default = "default_true_setting")]
+    pub enable_beam_rescore: bool,
 }
 
 fn default_corpus_max_clips() -> u32 {
@@ -258,6 +261,7 @@ impl Default for LailaisaySettings {
             save_personal_corpus: false,
             personal_corpus_max_clips: default_corpus_max_clips(),
             observe_post_paste_corrections: true,
+            enable_beam_rescore: true,
         }
     }
 }

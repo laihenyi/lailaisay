@@ -107,96 +107,176 @@ impl Transcriber for WhisperCppTranscriber {
             .create_state()
             .map_err(|e| SttError::Whisper(e.to_string()))?;
 
-        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-        params.set_print_special(false);
-        params.set_print_progress(true);
-        params.set_print_realtime(false);
-        // print_timestamps only affects C stderr when print_realtime is on.
-        params.set_print_timestamps(false);
-        // Segment t0/t1 come from whisper.cpp (centiseconds) without token-level
-        // timestamps. Token timestamps leaked digits (`1` / `１`) into text.
-        params.set_no_timestamps(false);
-        params.set_token_timestamps(false);
-        // Short digit / sequence clips: keep the first greedy decode instead of
-        // escalating temperature into CC / 字幕製作 hallucinations.
-        params.set_suppress_blank(crate::whisper_decode::SUPPRESS_BLANK);
-        params.set_suppress_non_speech_tokens(crate::whisper_decode::SUPPRESS_NON_SPEECH_TOKENS);
-        params.set_no_speech_thold(crate::whisper_decode::NO_SPEECH_THOLD);
-        params.set_logprob_thold(crate::whisper_decode::LOGPROB_THOLD);
-        params.set_temperature(crate::whisper_decode::TEMPERATURE);
-        params.set_temperature_inc(crate::whisper_decode::TEMPERATURE_INC);
-        if let Some(lang) = language {
-            // whisper.cpp wants "zh" not "zh-tw"; Traditional is a post-step.
-            let short = lang.split(['-', '_']).next().unwrap_or(lang);
-            params.set_language(Some(short));
-        }
-        if let Some(prompt) = initial_prompt {
-            if !prompt.is_empty() {
-                params.set_initial_prompt(prompt);
+        let (pass1, pass1_ms) = run_whisper_pass(
+            &mut state,
+            &ctx,
+            SamplingStrategy::Greedy { best_of: 1 },
+            &vad.samples,
+            &vad.spans,
+            language,
+            initial_prompt,
+        )?;
+
+        let mut final_transcript = pass1;
+        if opts.allow_beam_rescore && !final_transcript.text.trim().is_empty() {
+            let audio_secs = vad.samples.len() as f64 / crate::WHISPER_SAMPLE_RATE as f64;
+            let total_chars = final_transcript.text.chars().count().max(1);
+            let uncertain_chars: usize = final_transcript
+                .uncertain_spans()
+                .iter()
+                .map(|s| s.text.chars().count())
+                .sum();
+            let uncertain_ratio = uncertain_chars as f32 / total_chars as f32;
+            if crate::should_beam_rescore(
+                final_transcript.min_prob(),
+                uncertain_ratio,
+                audio_secs,
+                pass1_ms,
+            ) {
+                match run_whisper_pass(
+                    &mut state,
+                    &ctx,
+                    SamplingStrategy::BeamSearch {
+                        beam_size: 5,
+                        patience: -1.0,
+                    },
+                    &vad.samples,
+                    &vad.spans,
+                    language,
+                    initial_prompt,
+                ) {
+                    Ok((pass2, pass2_ms)) => {
+                        let c1 = crate::BeamCandidate {
+                            text: &final_transcript.text,
+                            mean_prob: final_transcript.mean_prob(),
+                            min_prob: final_transcript.min_prob(),
+                        };
+                        let c2 = crate::BeamCandidate {
+                            text: &pass2.text,
+                            mean_prob: pass2.mean_prob(),
+                            min_prob: pass2.min_prob(),
+                        };
+                        let accepted = crate::accept_beam_rescore(&c1, &c2);
+                        eprintln!(
+                            "[lailaisay-stt] [timing] beam_rescore accepted={accepted} pass1_ms={pass1_ms} pass2_ms={pass2_ms} mean1={:?} mean2={:?} min1={:?} min2={:?}",
+                            c1.mean_prob, c2.mean_prob, c1.min_prob, c2.min_prob
+                        );
+                        if accepted {
+                            final_transcript = pass2;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[lailaisay-stt] beam_rescore pass2 failed (keeping pass1): {e}");
+                    }
+                }
             }
         }
 
-        let started = std::time::Instant::now();
-        eprintln!(
-            "[lailaisay-stt] starting Whisper inference ({} samples)",
-            vad.samples.len()
-        );
-        state
-            .full(params, &vad.samples)
-            .map_err(|e| SttError::Whisper(e.to_string()))?;
-
-        eprintln!(
-            "[lailaisay-stt] Whisper inference completed in {:.2}s",
-            started.elapsed().as_secs_f64()
-        );
-        let eot_id = ctx.token_eot();
-        let n = state
-            .full_n_segments()
-            .map_err(|e| SttError::Whisper(e.to_string()))?;
-        let mut text = String::new();
-        let mut segments = Vec::new();
-        for i in 0..n {
-            let seg = match state.full_get_segment_text(i) {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            let t0 = state
-                .full_get_segment_t0(i)
-                .map(whisper_centiseconds_to_secs)
-                .unwrap_or(0.0);
-            let t1 = state
-                .full_get_segment_t1(i)
-                .map(whisper_centiseconds_to_secs)
-                .unwrap_or(t0);
-            let trimmed = seg.trim();
-            if !trimmed.is_empty() {
-                let (mean_prob, min_prob, uncertain_spans) =
-                    extract_whisper_segment_confidence(&state, i, eot_id, trimmed);
-                segments.push(
-                    TranscriptionSegment::new(trimmed.to_string(), t0, t1).with_confidence(
-                        mean_prob,
-                        min_prob,
-                        uncertain_spans,
-                    ),
-                );
-                text.push_str(trimmed);
-            }
-        }
-        crate::vad::remap_segments(&mut segments, &vad.spans);
-        let text = text.trim().to_string();
         if let Some(line) = lailaisay_core::format_unusable_whisper_log(
-            &text,
+            &final_transcript.text,
             language,
             initial_prompt.map(|s| s.chars().count()).unwrap_or(0),
         ) {
             eprintln!("{line}");
         }
-        Ok(Transcript {
-            text,
+        Ok(final_transcript)
+    }
+}
+
+fn run_whisper_pass(
+    state: &mut whisper_rs::WhisperState,
+    ctx: &WhisperContext,
+    strategy: SamplingStrategy,
+    vad_samples: &[f32],
+    vad_spans: &[crate::vad::SpeechSpan],
+    language: Option<&str>,
+    initial_prompt: Option<&str>,
+) -> Result<(Transcript, u128)> {
+    let mut params = FullParams::new(strategy);
+    params.set_print_special(false);
+    params.set_print_progress(true);
+    params.set_print_realtime(false);
+    // print_timestamps only affects C stderr when print_realtime is on.
+    params.set_print_timestamps(false);
+    // Segment t0/t1 come from whisper.cpp (centiseconds) without token-level
+    // timestamps. Token timestamps leaked digits (`1` / `１`) into text.
+    params.set_no_timestamps(false);
+    params.set_token_timestamps(false);
+    // Short digit / sequence clips: keep the first decode instead of
+    // escalating temperature into CC / 字幕製作 hallucinations.
+    params.set_suppress_blank(crate::whisper_decode::SUPPRESS_BLANK);
+    params.set_suppress_non_speech_tokens(crate::whisper_decode::SUPPRESS_NON_SPEECH_TOKENS);
+    params.set_no_speech_thold(crate::whisper_decode::NO_SPEECH_THOLD);
+    params.set_logprob_thold(crate::whisper_decode::LOGPROB_THOLD);
+    params.set_temperature(crate::whisper_decode::TEMPERATURE);
+    params.set_temperature_inc(crate::whisper_decode::TEMPERATURE_INC);
+    if let Some(lang) = language {
+        // whisper.cpp wants "zh" not "zh-tw"; Traditional is a post-step.
+        let short = lang.split(['-', '_']).next().unwrap_or(lang);
+        params.set_language(Some(short));
+    }
+    if let Some(prompt) = initial_prompt {
+        if !prompt.is_empty() {
+            params.set_initial_prompt(prompt);
+        }
+    }
+
+    let started = std::time::Instant::now();
+    eprintln!(
+        "[lailaisay-stt] starting Whisper inference ({} samples)",
+        vad_samples.len()
+    );
+    state
+        .full(params, vad_samples)
+        .map_err(|e| SttError::Whisper(e.to_string()))?;
+
+    let elapsed_ms = started.elapsed().as_millis();
+    eprintln!(
+        "[lailaisay-stt] Whisper inference completed in {:.2}s",
+        elapsed_ms as f64 / 1000.0
+    );
+    let eot_id = ctx.token_eot();
+    let n = state
+        .full_n_segments()
+        .map_err(|e| SttError::Whisper(e.to_string()))?;
+    let mut text = String::new();
+    let mut segments = Vec::new();
+    for i in 0..n {
+        let seg = match state.full_get_segment_text(i) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let t0 = state
+            .full_get_segment_t0(i)
+            .map(whisper_centiseconds_to_secs)
+            .unwrap_or(0.0);
+        let t1 = state
+            .full_get_segment_t1(i)
+            .map(whisper_centiseconds_to_secs)
+            .unwrap_or(t0);
+        let trimmed = seg.trim();
+        if !trimmed.is_empty() {
+            let (mean_prob, min_prob, uncertain_spans) =
+                extract_whisper_segment_confidence(state, i, eot_id, trimmed);
+            segments.push(
+                TranscriptionSegment::new(trimmed.to_string(), t0, t1).with_confidence(
+                    mean_prob,
+                    min_prob,
+                    uncertain_spans,
+                ),
+            );
+            text.push_str(trimmed);
+        }
+    }
+    crate::vad::remap_segments(&mut segments, vad_spans);
+    Ok((
+        Transcript {
+            text: text.trim().to_string(),
             language: language.map(|s| s.to_string()),
             segments,
-        })
-    }
+        },
+        elapsed_ms,
+    ))
 }
 
 /// Extract segment mean/min probabilities and contiguous low-confidence spans

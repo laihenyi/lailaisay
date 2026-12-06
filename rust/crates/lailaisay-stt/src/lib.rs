@@ -353,6 +353,62 @@ pub fn whisper_centiseconds_to_secs(cs: i64) -> f64 {
 ///
 /// Short digit clips often fail `no_speech` / logprob gates, then temperature
 /// fallbacks hallucinate `(CC)` / 字幕製作. Keep the first greedy pass.
+/// Summary of one Whisper pass for confidence-gated beam-rescore arbitration.
+#[derive(Debug, Clone, Copy)]
+pub struct BeamCandidate<'a> {
+    pub text: &'a str,
+    pub mean_prob: Option<f32>,
+    pub min_prob: Option<f32>,
+}
+
+/// Gate second-pass Whisper Beam Search (`beam_size = 5`) so slow CPUs, long
+/// clips, and already-confident utterances pay zero extra latency.
+pub fn should_beam_rescore(
+    pass1_min_prob: Option<f32>,
+    uncertain_char_ratio: f32,
+    audio_secs: f64,
+    pass1_ms: u128,
+) -> bool {
+    if !(audio_secs > 0.0 && audio_secs <= 15.0) {
+        return false;
+    }
+    if pass1_ms > 2500 {
+        return false;
+    }
+    let rtf = (pass1_ms as f64 / 1000.0) / audio_secs.max(0.1);
+    if rtf > 0.60 {
+        return false;
+    }
+    pass1_min_prob.is_some_and(|p| p < 0.55) || uncertain_char_ratio >= 0.15
+}
+
+/// Strict anti-regression gate deciding whether Pass 2 (Beam Search) replaces Pass 1 (Greedy).
+pub fn accept_beam_rescore(pass1: &BeamCandidate<'_>, pass2: &BeamCandidate<'_>) -> bool {
+    let t2 = pass2.text.trim();
+    if t2.is_empty() {
+        return false;
+    }
+    if lailaisay_core::unusable_whisper_reason(t2).is_some()
+        || lailaisay_core::is_likely_hallucination(t2)
+    {
+        return false;
+    }
+    let len1 = pass1.text.trim().chars().count();
+    let len2 = t2.chars().count();
+    if len1 >= 4 {
+        let ratio = len2 as f64 / len1 as f64;
+        if !(0.60..=1.50).contains(&ratio) {
+            return false;
+        }
+    }
+    let mean1 = pass1.mean_prob.unwrap_or(0.0);
+    let mean2 = pass2.mean_prob.unwrap_or(0.0);
+    let min1 = pass1.min_prob.unwrap_or(0.0);
+    let min2 = pass2.min_prob.unwrap_or(0.0);
+
+    (mean2 >= mean1 + 0.03) || (min2 >= min1 + 0.08 && mean2 + 0.01 >= mean1)
+}
+
 pub mod whisper_decode {
     pub const NO_SPEECH_THOLD: f32 = 0.4;
     pub const LOGPROB_THOLD: f32 = -1.5;
@@ -437,5 +493,86 @@ mod timestamp_tests {
         assert_eq!(whisper_decode::TEMPERATURE_INC, 0.0);
         assert!(whisper_decode::SUPPRESS_NON_SPEECH_TOKENS);
         assert!(whisper_decode::SUPPRESS_BLANK);
+    }
+
+    #[test]
+    fn beam_rescore_gate_respects_duration_rtf_and_confidence() {
+        // Short, fast, low-confidence -> triggers.
+        assert!(crate::should_beam_rescore(Some(0.45), 0.05, 4.0, 600));
+        // Short, fast, high uncertain-char ratio -> triggers.
+        assert!(crate::should_beam_rescore(Some(0.62), 0.20, 4.0, 600));
+        // High confidence & low uncertain ratio -> skips.
+        assert!(!crate::should_beam_rescore(Some(0.88), 0.02, 4.0, 600));
+        // Long audio (>15s) -> skips.
+        assert!(!crate::should_beam_rescore(Some(0.30), 0.40, 16.0, 1000));
+        // Slow CPU (>2500ms) -> skips.
+        assert!(!crate::should_beam_rescore(Some(0.30), 0.40, 10.0, 2600));
+        // Slow RTF (>0.60) -> skips.
+        assert!(!crate::should_beam_rescore(Some(0.30), 0.40, 2.0, 1500));
+    }
+
+    #[test]
+    fn beam_rescore_accept_blocks_hallucination_and_length_drift() {
+        use crate::{accept_beam_rescore, BeamCandidate};
+        let p1 = BeamCandidate {
+            text: "我們推動登塔學校計畫",
+            mean_prob: Some(0.70),
+            min_prob: Some(0.42),
+        };
+        let good = BeamCandidate {
+            text: "我們推動燈塔學校計畫",
+            mean_prob: Some(0.82),
+            min_prob: Some(0.68),
+        };
+        assert!(accept_beam_rescore(&p1, &good));
+
+        // Min-prob jump (+0.10) with near-equal mean -> accept.
+        let min_jump = BeamCandidate {
+            text: "我們推動燈塔學校計畫",
+            mean_prob: Some(0.70),
+            min_prob: Some(0.55),
+        };
+        assert!(accept_beam_rescore(&p1, &min_jump));
+
+        // Hallucination -> reject even with high prob.
+        let hall = BeamCandidate {
+            text: "請不吝點讚訂閱轉發打賞支持明鏡與點點欄目",
+            mean_prob: Some(0.99),
+            min_prob: Some(0.95),
+        };
+        assert!(!accept_beam_rescore(&p1, &hall));
+
+        // Empty or severe truncation/expansion -> reject.
+        let empty = BeamCandidate {
+            text: "   ",
+            mean_prob: Some(0.99),
+            min_prob: Some(0.99),
+        };
+        assert!(!accept_beam_rescore(&p1, &empty));
+        let truncated = BeamCandidate {
+            text: "我們",
+            mean_prob: Some(0.95),
+            min_prob: Some(0.90),
+        };
+        assert!(!accept_beam_rescore(&p1, &truncated));
+    }
+
+    #[test]
+    fn worker_protocol_request_beam_rescore_is_backward_compatible() {
+        use crate::worker_protocol::Request;
+        let legacy = r#"{"samples":[0.0],"language":"zh","prompt":null}"#;
+        let req: Request = serde_json::from_str(legacy).unwrap();
+        assert_eq!(req.allow_beam_rescore, None);
+
+        let with_beam = Request {
+            samples: vec![0.0],
+            language: Some("zh".into()),
+            prompt: None,
+            allow_beam_rescore: Some(true),
+        };
+        let json = serde_json::to_string(&with_beam).unwrap();
+        assert!(json.contains("allow_beam_rescore"));
+        let round: Request = serde_json::from_str(&json).unwrap();
+        assert_eq!(round.allow_beam_rescore, Some(true));
     }
 }
