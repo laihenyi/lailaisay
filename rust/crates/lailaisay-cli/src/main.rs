@@ -8,12 +8,14 @@ use clap::{Parser, Subcommand, ValueEnum};
 use lailaisay_core::{
     aggregate_report, apply_post_llm_terms, check_regression, custom_words_path,
     evaluate_sample_against, load_bench_manifest, phonetic_glossary_path, post_process,
-    settings_path, whisper_decode_language, whisper_initial_prompt, AiEnhancementMode,
-    CustomWordDictionary, EvalNormalizeOptions, EvalReport, LailaisaySettings, OutputStyle,
-    PhoneticGlossary, PostProcessOptions, SampleTiming, TranscriptionSegment,
+    post_process_with_context, settings_path, whisper_decode_language, whisper_initial_prompt,
+    whisper_initial_prompt_with_budget, AiEnhancementMode, CustomWordDictionary,
+    EvalNormalizeOptions, EvalReport, LailaisaySettings, OutputStyle, PhoneticGlossary,
+    PostProcessOptions, SampleTiming, TranscriptionSegment, VocabSelectionContext,
+    POLISH_VOCAB_MAX_TERMS, WHISPER_PROMPT_MAX_TERMS, WHISPER_PROMPT_TOKEN_BUDGET,
 };
 use lailaisay_enhance::enhance_with_note_vocab;
-use lailaisay_stt::{open_auto, open_backend, BackendKind, Transcriber};
+use lailaisay_stt::{open_auto, open_backend, BackendKind, TranscribeOptions, Transcriber};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -350,15 +352,27 @@ async fn run_pipeline(
     copy: bool,
     paste: bool,
 ) -> Result<()> {
-    let prompt = whisper_initial_prompt(settings, Some(&dict.prompt_text()));
+    let vctx = VocabSelectionContext::default();
+    let prompt = whisper_initial_prompt_with_budget(settings, dict, &vctx);
+    let vocab = dict.top_k_terms(
+        &vctx,
+        WHISPER_PROMPT_MAX_TERMS,
+        Some(WHISPER_PROMPT_TOKEN_BUDGET),
+    );
 
     let started = Instant::now();
     let lang = whisper_decode_language(settings);
+    let opts = TranscribeOptions {
+        language: lang.as_deref(),
+        initial_prompt: prompt.as_deref(),
+        vocabulary: &vocab,
+        allow_beam_rescore: false,
+    };
     let transcript = if let Some(path) = wav {
         eprintln!("transcribing {} …", path.display());
-        backend.transcribe_wav(path, lang.as_deref(), prompt.as_deref())?
+        backend.transcribe_wav_with(path, &opts)?
     } else if let Some(samples) = pcm {
-        backend.transcribe_pcm16k(samples, lang.as_deref(), prompt.as_deref())?
+        backend.transcribe_pcm16k_with(samples, &opts)?
     } else {
         bail!("no audio");
     };
@@ -502,11 +516,21 @@ async fn run_bench(
 
     let norm_opts = EvalNormalizeOptions::default();
     let lang = whisper_decode_language(&settings);
-    let prompt = whisper_initial_prompt(&settings, Some(&dict.prompt_text()));
     let mut sample_evals = Vec::with_capacity(cases.len());
 
     for case in &cases {
         let total_started = Instant::now();
+        let vctx = VocabSelectionContext {
+            app_bundle: case.app_bundle.as_deref(),
+            cursor_context: case.cursor_context.as_deref(),
+            now_unix: 0,
+        };
+        let prompt = whisper_initial_prompt_with_budget(&settings, &dict, &vctx);
+        let vocab_terms = dict.top_k_terms(
+            &vctx,
+            WHISPER_PROMPT_MAX_TERMS,
+            Some(WHISPER_PROMPT_TOKEN_BUDGET),
+        );
         let (raw, segments, audio_secs, stt_ms) = if !text_only {
             if let Some(rel) = case.audio_path.as_deref() {
                 let wav = {
@@ -520,10 +544,16 @@ async fn run_bench(
                 let samples = lailaisay_stt::audio::load_wav_mono16k(&wav)?;
                 let a_secs = samples.len() as f64 / lailaisay_stt::WHISPER_SAMPLE_RATE as f64;
                 let stt_started = Instant::now();
+                let opts = TranscribeOptions {
+                    language: lang.as_deref(),
+                    initial_prompt: prompt.as_deref(),
+                    vocabulary: &vocab_terms,
+                    allow_beam_rescore: false,
+                };
                 let tr = stt
                     .as_ref()
                     .expect("stt loaded when audio cases exist")
-                    .transcribe_pcm16k(&samples, lang.as_deref(), prompt.as_deref())?;
+                    .transcribe_pcm16k_with(&samples, &opts)?;
                 let ms = stt_started.elapsed().as_secs_f64() * 1000.0;
                 (tr.text, tr.segments, Some(a_secs), Some(ms))
             } else {
@@ -565,7 +595,7 @@ async fn run_bench(
         } else {
             Some(segments.as_slice())
         };
-        let local = post_process(
+        let local = post_process_with_context(
             &raw,
             PostProcessOptions {
                 settings: &settings,
@@ -573,12 +603,13 @@ async fn run_bench(
                 glossary: &glossary,
                 segments: seg_slice,
             },
+            case.app_bundle.as_deref(),
         );
         let local_ms = local_started.elapsed().as_secs_f64() * 1000.0;
 
         let (actual, enhance_ms) = if enhance {
             let enh_started = Instant::now();
-            let vocab = dict.polish_vocabulary_block();
+            let vocab = dict.polish_vocabulary_block_for(&vctx, POLISH_VOCAB_MAX_TERMS);
             let out = enhance_with_note_vocab(&local, &settings, OutputStyle::General, vocab.as_deref())
                 .await
                 .map(|o| o.text)

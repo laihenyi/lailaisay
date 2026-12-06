@@ -5,6 +5,7 @@
 //! lailaisay-owned rewrite using the `pinyin` crate — not a GPL Swift port.
 
 use crate::chinese::is_chinese_character;
+use crate::phonetic::{char_phonetic_distance, zh_tw_pinyin_readings};
 
 /// Max Latin/pinyin edit-distance ÷ longer length (typefree `maxLatinDifference`).
 const MAX_LATIN_DIFFERENCE: f64 = 0.5;
@@ -20,20 +21,6 @@ const MEANINGFUL_HOMOPHONES: &[&[char]] = &[
     &['像', '象'],
     &['須', '需'],
     &['即', '既'],
-];
-
-const SIMILAR_INITIALS: &[&[&str]] = &[
-    &["zh", "z"],
-    &["ch", "c"],
-    &["sh", "s"],
-    &["n", "l"],
-    &["f", "h"],
-    &["r", "l"],
-];
-
-const INITIALS: &[&str] = &[
-    "zh", "ch", "sh", "b", "p", "m", "f", "d", "t", "n", "l", "g", "k", "h", "j", "q", "x", "r",
-    "z", "c", "s", "y", "w",
 ];
 
 /// True when `old` → `new` looks like a speech-recognition mishearing.
@@ -68,7 +55,7 @@ pub fn is_likely_mishearing(old: &str, new: &str) -> bool {
             if is_meaningful_homophone(x.ch, y.ch) {
                 return false;
             }
-            if !syllables_sound_alike(&x.sound, &y.sound) {
+            if char_phonetic_distance(x.ch, y.ch) > 0.35 {
                 return false;
             }
         }
@@ -137,9 +124,9 @@ fn units_of(text: &str) -> Vec<Unit> {
 }
 
 fn pinyin_key(ch: char) -> String {
-    use pinyin::ToPinyin;
-    ch.to_pinyin()
-        .map(|p| p.plain().to_string())
+    zh_tw_pinyin_readings(ch)
+        .into_iter()
+        .next()
         .unwrap_or_default()
 }
 
@@ -147,38 +134,6 @@ fn is_meaningful_homophone(a: char, b: char) -> bool {
     MEANINGFUL_HOMOPHONES
         .iter()
         .any(|set| set.contains(&a) && set.contains(&b))
-}
-
-fn syllables_sound_alike(x: &str, y: &str) -> bool {
-    if x == y || x.is_empty() || y.is_empty() {
-        return x == y;
-    }
-    let (ix, fx) = split_syllable(x);
-    let (iy, fy) = split_syllable(y);
-    let initials_ok = ix == iy
-        || SIMILAR_INITIALS
-            .iter()
-            .any(|g| g.contains(&ix) && g.contains(&iy));
-    initials_ok && final_core(fx) == final_core(fy)
-}
-
-fn split_syllable(syllable: &str) -> (&str, &str) {
-    for initial in INITIALS {
-        if syllable.starts_with(initial) && syllable.len() > initial.len() {
-            return (initial, &syllable[initial.len()..]);
-        }
-    }
-    ("", syllable)
-}
-
-fn final_core(final_: &str) -> &str {
-    if let Some(rest) = final_.strip_suffix("ng") {
-        rest
-    } else if let Some(rest) = final_.strip_suffix('n') {
-        rest
-    } else {
-        final_
-    }
 }
 
 fn edit_distance(a: &str, b: &str) -> usize {
@@ -230,5 +185,6 @@ mod tests {
         assert!(!is_likely_mishearing("是不是", "是否"));
         assert!(!is_likely_mishearing("same", "same"));
         assert!(!is_likely_mishearing("", "當責"));
+        assert!(!is_likely_mishearing("馬路", "慢路"));
     }
 }

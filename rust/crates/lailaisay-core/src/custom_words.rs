@@ -1,10 +1,58 @@
-use crate::chinese::is_cjk_script;
+use crate::chinese::{is_chinese_character, is_cjk_script};
 use regex::{escape, RegexBuilder};
 use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::HashSet;
 use std::path::Path;
 use uuid::Uuid;
 
 use crate::error::LailaisayError;
+
+/// Conservative Whisper initial-prompt token budget (leaves headroom below 224 cap).
+pub const WHISPER_PROMPT_TOKEN_BUDGET: usize = 200;
+/// Maximum number of terms selected for Whisper / Qwen STT prompting.
+pub const WHISPER_PROMPT_MAX_TERMS: usize = 30;
+/// Maximum number of dictionary lines sent to LLM polish vocabulary block.
+pub const POLISH_VOCAB_MAX_TERMS: usize = 45;
+
+#[derive(Debug, Clone, Default)]
+pub struct VocabSelectionContext<'a> {
+    pub app_bundle: Option<&'a str>,
+    pub cursor_context: Option<&'a str>,
+    pub now_unix: u64,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Conservative Whisper multilingual BPE token estimate:
+/// `ceil(1.5 * cjk) + ceil(ascii_alnum / 3) + punct`.
+pub fn estimate_whisper_tokens(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut cjk = 0usize;
+    let mut ascii = 0usize;
+    let mut punct = 0usize;
+    for c in text.chars() {
+        if is_chinese_character(c) {
+            cjk += 1;
+        } else if c.is_ascii_alphanumeric() {
+            ascii += 1;
+        } else if !c.is_whitespace() {
+            punct += 1;
+        }
+    }
+    ((cjk * 3).div_ceil(2)) + ascii.div_ceil(3) + punct
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -41,6 +89,14 @@ pub struct CustomWordEntry {
     pub source: EntrySource,
     #[serde(default)]
     pub entry_type: EntryType,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_bundles: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub hit_count: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub last_used_unix: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pinned: bool,
 }
 
 fn default_true() -> bool {
@@ -58,6 +114,10 @@ impl CustomWordEntry {
             match_whole_word: false,
             source: EntrySource::Manual,
             entry_type: EntryType::Replacement,
+            app_bundles: Vec::new(),
+            hit_count: 0,
+            last_used_unix: 0,
+            pinned: false,
         }
     }
 
@@ -195,22 +255,89 @@ impl CustomWordDictionary {
             .collect()
     }
 
-    /// Whisper initial-prompt biasing text (context sentence, not a raw list).
+    /// Whisper / Qwen initial-prompt biasing text (dynamic Top-K within token budget).
     pub fn prompt_text(&self) -> String {
-        let words: Vec<&str> = self
-            .enabled_prompt_entries()
-            .into_iter()
-            .map(|e| e.original.as_str())
-            .collect();
+        self.prompt_text_for(
+            &VocabSelectionContext::default(),
+            WHISPER_PROMPT_TOKEN_BUDGET,
+        )
+    }
+
+    /// Rank and return top-K canonical vocabulary terms across BOTH `Prompt` entries
+    /// and `Replacement` target spellings (skipping single-char CJK like `裏→裡`).
+    pub fn top_k_terms(
+        &self,
+        ctx: &VocabSelectionContext<'_>,
+        max_terms: usize,
+        max_tokens: Option<usize>,
+    ) -> Vec<String> {
+        if !self.is_enabled || max_terms == 0 {
+            return Vec::new();
+        }
+        let mut ranked: Vec<(f64, u32, usize, String)> = Vec::new();
+        for (idx, e) in self.entries.iter().enumerate() {
+            if !e.is_enabled {
+                continue;
+            }
+            let term = match e.entry_type {
+                EntryType::Prompt => e.original.trim(),
+                EntryType::Replacement => e.replacement.trim(),
+            };
+            if term.is_empty() || term.chars().all(|c| !c.is_alphanumeric()) {
+                continue;
+            }
+            if e.is_replacement_entry()
+                && term.chars().count() < 2
+                && term.chars().all(is_chinese_character)
+            {
+                continue;
+            }
+            let score = score_entry_for_context(e, term, ctx);
+            ranked.push((score, e.hit_count, idx, term.to_string()));
+        }
+        ranked.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let mut used_tokens = 0usize;
+        for (_, _, _, term) in ranked {
+            if !seen.insert(term.clone()) {
+                continue;
+            }
+            if let Some(budget) = max_tokens {
+                let cost = estimate_whisper_tokens(&term) + usize::from(!out.is_empty());
+                if used_tokens + cost > budget {
+                    continue;
+                }
+                used_tokens += cost;
+            }
+            out.push(term);
+            if out.len() >= max_terms {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Context-ranked Whisper initial prompt sentence strictly capped by `token_budget`.
+    pub fn prompt_text_for(&self, ctx: &VocabSelectionContext<'_>, token_budget: usize) -> String {
+        if token_budget < 12 {
+            return String::new();
+        }
+        // Reserve ~14 tokens for the wrapper prefix (`以下內容可能提及：…。`).
+        let inner_budget = token_budget.saturating_sub(14);
+        let words = self.top_k_terms(ctx, WHISPER_PROMPT_MAX_TERMS, Some(inner_budget));
         if words.is_empty() {
             return String::new();
         }
-        let contains_chinese = words.iter().any(|w| {
-            w.chars().any(|c| {
-                let v = c as u32;
-                (0x4E00..=0x9FFF).contains(&v) || (0x3400..=0x4DBF).contains(&v)
-            })
-        });
+        let contains_chinese = words
+            .iter()
+            .any(|w| w.chars().any(is_chinese_character));
         if contains_chinese {
             format!("以下內容可能提及：{}。", words.join("、"))
         } else {
@@ -218,36 +345,103 @@ impl CustomWordDictionary {
         }
     }
 
-    /// Lines for the Dictate polish vocabulary block (existing dictionary only).
-    /// Prompt entries are preferred spellings; replacement entries are
-    /// `original → replacement` (phonetic / ASR near-matches).
+    /// Lines for the Dictate polish vocabulary block (capped at `POLISH_VOCAB_MAX_TERMS`).
     pub fn polish_vocabulary_block(&self) -> Option<String> {
-        if !self.is_enabled {
+        self.polish_vocabulary_block_for(&VocabSelectionContext::default(), POLISH_VOCAB_MAX_TERMS)
+    }
+
+    /// Context-ranked vocabulary block for LLM polish preserving `"from" → "to"` syntax.
+    pub fn polish_vocabulary_block_for(
+        &self,
+        ctx: &VocabSelectionContext<'_>,
+        max_terms: usize,
+    ) -> Option<String> {
+        if !self.is_enabled || max_terms == 0 {
             return None;
         }
-        let mut lines = Vec::new();
-        for e in self.enabled_prompt_entries() {
-            let term = e.original.trim();
-            if !term.is_empty() {
-                lines.push(format!("- \"{term}\""));
-            }
-        }
-        for e in self.enabled_replacement_entries() {
-            let from = e.original.trim();
-            let to = e.replacement.trim();
-            if from.is_empty() || to.is_empty() {
+        let mut ranked: Vec<(f64, u32, usize, String)> = Vec::new();
+        for (idx, e) in self.entries.iter().enumerate() {
+            if !e.is_enabled {
                 continue;
             }
-            if from == to {
-                lines.push(format!("- \"{to}\""));
-            } else {
-                lines.push(format!("- \"{from}\" → \"{to}\""));
-            }
+            let (term_for_score, line) = match e.entry_type {
+                EntryType::Prompt => {
+                    let term = e.original.trim();
+                    if term.is_empty() {
+                        continue;
+                    }
+                    (term, format!("- \"{term}\""))
+                }
+                EntryType::Replacement => {
+                    let from = e.original.trim();
+                    let to = e.replacement.trim();
+                    if from.is_empty() || to.is_empty() {
+                        continue;
+                    }
+                    let line = if from == to {
+                        format!("- \"{to}\"")
+                    } else {
+                        format!("- \"{from}\" → \"{to}\"")
+                    };
+                    (to, line)
+                }
+            };
+            let score = score_entry_for_context(e, term_for_score, ctx);
+            ranked.push((score, e.hit_count, idx, line));
         }
+        ranked.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        let lines: Vec<String> = ranked
+            .into_iter()
+            .take(max_terms)
+            .map(|(_, _, _, l)| l)
+            .collect();
         if lines.is_empty() {
             None
         } else {
             Some(lines.join("\n"))
+        }
+    }
+
+    /// Ergonomic wrapper for selecting top-K polish vocabulary by app bundle & cursor context.
+    pub fn select_polish_vocabulary(
+        &self,
+        app_bundle: Option<&str>,
+        cursor_context: Option<&str>,
+        max_terms: usize,
+    ) -> Option<String> {
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let ctx = VocabSelectionContext {
+            app_bundle,
+            cursor_context,
+            now_unix,
+        };
+        self.polish_vocabulary_block_for(&ctx, max_terms)
+    }
+
+    /// Record a successful hit on an entry (updates hit count, recency, and app affinity).
+    pub fn record_hit(&mut self, id: Uuid, app_bundle: Option<&str>, now_unix: u64) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
+            entry.hit_count = entry.hit_count.saturating_add(1);
+            if now_unix > 0 {
+                entry.last_used_unix = entry.last_used_unix.max(now_unix);
+            }
+            if let Some(bundle) = app_bundle.map(str::trim).filter(|s| !s.is_empty()) {
+                if !entry
+                    .app_bundles
+                    .iter()
+                    .any(|b| b.eq_ignore_ascii_case(bundle))
+                {
+                    entry.app_bundles.push(bundle.to_string());
+                }
+            }
         }
     }
 
@@ -291,6 +485,18 @@ impl CustomWordDictionary {
                 existing.case_sensitive = entry.case_sensitive;
                 existing.match_whole_word = entry.match_whole_word;
                 existing.entry_type = entry.entry_type;
+                existing.hit_count = existing.hit_count.max(entry.hit_count);
+                existing.last_used_unix = existing.last_used_unix.max(entry.last_used_unix);
+                existing.pinned |= entry.pinned;
+                for b in entry.app_bundles {
+                    if !existing
+                        .app_bundles
+                        .iter()
+                        .any(|eb| eb.eq_ignore_ascii_case(&b))
+                    {
+                        existing.app_bundles.push(b);
+                    }
+                }
                 stats.updated += 1;
             } else {
                 if self.entries.iter().any(|e| e.id == entry.id) {
@@ -395,6 +601,78 @@ impl CustomWordDictionary {
     }
 }
 
+fn score_entry_for_context(
+    entry: &CustomWordEntry,
+    term: &str,
+    ctx: &VocabSelectionContext<'_>,
+) -> f64 {
+    let mut score = 0.0f64;
+    if entry.pinned {
+        score += 100.0;
+    }
+    if let Some(bundle) = ctx.app_bundle.map(str::trim).filter(|s| !s.is_empty()) {
+        if entry
+            .app_bundles
+            .iter()
+            .any(|b| b.eq_ignore_ascii_case(bundle))
+        {
+            score += 4.0;
+        } else {
+            let prefix = bundle.split('.').take(2).collect::<Vec<_>>().join(".");
+            if !prefix.is_empty()
+                && entry
+                    .app_bundles
+                    .iter()
+                    .any(|b| b.to_ascii_lowercase().starts_with(&prefix.to_ascii_lowercase()))
+            {
+                score += 1.5;
+            }
+        }
+    }
+    if let Some(cursor) = ctx.cursor_context.map(str::trim).filter(|s| !s.is_empty()) {
+        if cursor.contains(term) {
+            score += 5.0;
+        } else {
+            let term_chars: Vec<char> = term.chars().collect();
+            let mut bigram_hit = false;
+            if term_chars.len() >= 2 {
+                for w in term_chars.windows(2) {
+                    if w.iter().copied().all(is_chinese_character) {
+                        let bg: String = w.iter().collect();
+                        if cursor.contains(&bg) {
+                            bigram_hit = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if bigram_hit {
+                score += 3.0;
+            } else {
+                let cursor_lower = cursor.to_ascii_lowercase();
+                let ascii_hit = term
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|tok| tok.len() >= 3 && cursor_lower.contains(&tok.to_ascii_lowercase()));
+                if ascii_hit {
+                    score += 3.0;
+                }
+            }
+        }
+    }
+    if ctx.now_unix > 0 && entry.last_used_unix > 0 && ctx.now_unix >= entry.last_used_unix {
+        let age_days = (ctx.now_unix - entry.last_used_unix) as f64 / 86_400.0;
+        score += 3.0 * 0.5_f64.powf(age_days / 14.0);
+    }
+    if entry.hit_count > 0 {
+        score += 1.5 * ((entry.hit_count as f64) + 1.0).ln();
+    }
+    match entry.source {
+        EntrySource::Manual | EntrySource::Learned => score += 0.5,
+        EntrySource::Imported | EntrySource::NaturalInput => {}
+    }
+    score
+}
+
 /// Replace an ASCII digit run only when it is not inside a longer alnum token.
 fn replace_ascii_digit_original(text: &str, original: &str, replacement: &str) -> String {
     if original.is_empty() {
@@ -482,6 +760,48 @@ mod tests {
         dict.add_entry(CustomWordEntry::prompt("當責"));
         dict.add_entry(CustomWordEntry::prompt("燈塔學校"));
         assert_eq!(dict.prompt_text(), "以下內容可能提及：當責、燈塔學校。");
+    }
+
+    #[test]
+    fn prompt_includes_replacement_targets_and_enforces_token_budget() {
+        let mut dict = CustomWordDictionary::default();
+        dict.add_entry(CustomWordEntry::replacement("裏", "裡")); // 1-char CJK skipped
+        dict.add_entry(CustomWordEntry::replacement("登塔學校", "燈塔學校"));
+        let p = dict.prompt_text();
+        assert!(p.contains("燈塔學校"), "{p}");
+        assert!(!p.contains('裡'), "{p}");
+
+        // 200 entries must stay strictly within WHISPER_PROMPT_TOKEN_BUDGET.
+        let mut big = CustomWordDictionary::default();
+        for i in 0..200 {
+            big.add_entry(CustomWordEntry::prompt(format!("專有名詞條目{i}")));
+        }
+        let budgeted = big.prompt_text();
+        assert!(
+            estimate_whisper_tokens(&budgeted) <= WHISPER_PROMPT_TOKEN_BUDGET,
+            "tokens={}",
+            estimate_whisper_tokens(&budgeted)
+        );
+    }
+
+    #[test]
+    fn dynamic_top_k_ranks_by_app_bundle_cursor_and_pinned() {
+        let mut dict = CustomWordDictionary::default();
+        dict.add_entry(CustomWordEntry::prompt("一般詞彙"));
+        let mut cursor_entry = CustomWordEntry::prompt("OpenWrt");
+        cursor_entry.app_bundles.push("com.todesktop.cursor".into());
+        dict.add_entry(cursor_entry);
+        let mut pinned_entry = CustomWordEntry::prompt("核心術語");
+        pinned_entry.pinned = true;
+        dict.add_entry(pinned_entry);
+
+        let ctx = VocabSelectionContext {
+            app_bundle: Some("com.todesktop.cursor"),
+            cursor_context: Some("正在設定 OpenWrt 路由器"),
+            now_unix: 1_700_000_000,
+        };
+        let top = dict.top_k_terms(&ctx, 2, None);
+        assert_eq!(top, vec!["核心術語".to_string(), "OpenWrt".to_string()]);
     }
 
     #[test]

@@ -4,9 +4,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use lailaisay_core::{
-    apply_post_llm_terms, custom_words_path, phonetic_glossary_path, post_process, settings_path,
+    apply_post_llm_terms, custom_words_path, phonetic_glossary_path, post_process,
+    post_process_with_context, settings_path, whisper_initial_prompt_with_budget,
     AiEnhancementMode, CustomWordDictionary, LailaisaySettings, OutputStyle, PhoneticGlossary,
-    PostProcessOptions,
+    PostProcessOptions, VocabSelectionContext, POLISH_VOCAB_MAX_TERMS, WHISPER_PROMPT_MAX_TERMS,
+    WHISPER_PROMPT_TOKEN_BUDGET,
 };
 use lailaisay_enhance::{enhance_edit, enhance_with_note_vocab};
 use lailaisay_paste::PasteTarget;
@@ -145,8 +147,35 @@ fn load_glossary() -> Result<PhoneticGlossary> {
     )?)
 }
 
+fn vocab_context(ctx: &AppContext) -> VocabSelectionContext<'_> {
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    VocabSelectionContext {
+        app_bundle: ctx
+            .paste_target
+            .as_ref()
+            .map(|t| t.bundle_id.as_str())
+            .filter(|s| !s.is_empty()),
+        cursor_context: None,
+        now_unix,
+    }
+}
+
 pub fn whisper_prompt(ctx: &AppContext) -> Option<String> {
-    lailaisay_core::whisper_initial_prompt(&ctx.settings, Some(&ctx.dictionary.prompt_text()))
+    let vctx = vocab_context(ctx);
+    whisper_initial_prompt_with_budget(&ctx.settings, &ctx.dictionary, &vctx)
+}
+
+/// Top-K canonical dictionary terms for STT backends supporting vocabulary hints (e.g. Qwen3-ASR).
+pub fn whisper_vocabulary(ctx: &AppContext) -> Vec<String> {
+    let vctx = vocab_context(ctx);
+    ctx.dictionary.top_k_terms(
+        &vctx,
+        WHISPER_PROMPT_MAX_TERMS,
+        Some(WHISPER_PROMPT_TOKEN_BUDGET),
+    )
 }
 
 pub fn open_stt(model: Option<&std::path::Path>) -> Result<Box<dyn Transcriber>> {
@@ -169,7 +198,12 @@ pub async fn run_text_pipeline(
     paste: bool,
 ) -> Result<TextPipelineOutcome> {
     let t_local = std::time::Instant::now();
-    let local = post_process(
+    let app_bundle = ctx
+        .paste_target
+        .as_ref()
+        .map(|t| t.bundle_id.as_str())
+        .filter(|s| !s.is_empty());
+    let local = post_process_with_context(
         &transcript.text,
         PostProcessOptions {
             settings: &ctx.settings,
@@ -177,12 +211,15 @@ pub async fn run_text_pipeline(
             glossary: &ctx.glossary,
             segments: transcript.post_process_segments(),
         },
+        app_bundle,
     );
     tracing::info!(?local, "local pipeline");
     let local_ms = t_local.elapsed().as_millis();
 
     let t_enhance = std::time::Instant::now();
-    let vocab = ctx.dictionary.polish_vocabulary_block();
+    let vocab = ctx
+        .dictionary
+        .select_polish_vocabulary(app_bundle, None, POLISH_VOCAB_MAX_TERMS);
     let outcome = enhance_with_note_vocab(
         &local,
         &ctx.settings,

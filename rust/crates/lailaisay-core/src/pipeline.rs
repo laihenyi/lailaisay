@@ -1,8 +1,11 @@
 use crate::chinese::{contains_chinese, is_chinese_character, to_traditional};
-use crate::custom_words::CustomWordDictionary;
+use crate::custom_words::{
+    estimate_whisper_tokens, CustomWordDictionary, VocabSelectionContext,
+    WHISPER_PROMPT_TOKEN_BUDGET,
+};
 use crate::hallucination::{is_likely_hallucination, strip_common_hallucination_phrases};
 use crate::output_language_command::apply_spoken_translate_command;
-use crate::phonetic::PhoneticGlossary;
+use crate::phonetic::{PhoneticGlossary, PhoneticMatcher};
 use crate::punctuation::{
     collapse_repeated_punctuation, punctuated_text, sanitize_transcription_segments,
     TranscriptionSegment,
@@ -28,16 +31,25 @@ pub struct PostProcessOptions<'a> {
 }
 
 /// Full local pipeline: tokens → punctuation → Traditional → fillers/corrections
-/// → replacements → phonetic glossary → hallucination filter.
+/// → replacements → confidence-aware phonetic matcher → hallucination filter.
 pub fn post_process(raw: &str, opts: PostProcessOptions<'_>) -> String {
+    post_process_with_context(raw, opts, None)
+}
+
+/// Same as [`post_process`] with optional foreground `app_bundle` for disambiguation.
+pub fn post_process_with_context(
+    raw: &str,
+    opts: PostProcessOptions<'_>,
+    app_bundle: Option<&str>,
+) -> String {
     if raw.trim().is_empty() && opts.segments.is_none() {
         return String::new();
     }
 
-    let mut text = if let Some(segments) = opts.segments {
-        let cleaned = sanitize_transcription_segments(segments);
+    let sanitized_segments = opts.segments.map(sanitize_transcription_segments);
+    let mut text = if let Some(cleaned) = sanitized_segments.as_deref() {
         if cleaned.len() >= 2 {
-            punctuated_text(&cleaned)
+            punctuated_text(cleaned)
         } else {
             let joined = if raw.is_empty() {
                 cleaned
@@ -82,7 +94,8 @@ pub fn post_process(raw: &str, opts: PostProcessOptions<'_>) -> String {
     }
 
     text = opts.dictionary.apply_replacements(&text);
-    text = opts.glossary.correct(&text);
+    let matcher = PhoneticMatcher::build(opts.glossary, opts.dictionary);
+    text = matcher.correct_with_context(&text, sanitized_segments.as_deref(), app_bundle);
 
     if settings.disable_auto_capitalization {
         text = text.to_lowercase();
@@ -217,6 +230,45 @@ pub fn whisper_initial_prompt(
     }
     if let Some(extra) = dictionary_prompt.map(str::trim).filter(|s| !s.is_empty()) {
         parts.push(extra.to_string());
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+/// Token-budgeted Whisper / Qwen initial prompt (`<= WHISPER_PROMPT_TOKEN_BUDGET`).
+///
+/// Deducts user custom prompt and language digit prompt tokens first, then fills
+/// the remaining budget with dynamic Top-K dictionary terms ranked by `ctx`.
+pub fn whisper_initial_prompt_with_budget(
+    settings: &LailaisaySettings,
+    dictionary: &CustomWordDictionary,
+    ctx: &VocabSelectionContext<'_>,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    let mut used = 0usize;
+    let user = settings.voice_recognition_prompt.trim();
+    if !user.is_empty() {
+        used += estimate_whisper_tokens(user);
+        parts.push(user.to_string());
+    }
+    match whisper_decode_language(settings).as_deref() {
+        Some("zh") => {
+            used += estimate_whisper_tokens(WHISPER_ZH_DIGIT_PROMPT);
+            parts.push(WHISPER_ZH_DIGIT_PROMPT.to_string());
+        }
+        Some("en") => {
+            used += estimate_whisper_tokens(WHISPER_EN_DIGIT_PROMPT);
+            parts.push(WHISPER_EN_DIGIT_PROMPT.to_string());
+        }
+        _ => {}
+    }
+    let remaining = WHISPER_PROMPT_TOKEN_BUDGET.saturating_sub(used);
+    let dict_prompt = dictionary.prompt_text_for(ctx, remaining);
+    if !dict_prompt.is_empty() {
+        parts.push(dict_prompt);
     }
     if parts.is_empty() {
         None
@@ -519,7 +571,8 @@ pub fn apply_post_llm_terms(
     glossary: &PhoneticGlossary,
 ) -> String {
     let text = dictionary.apply_replacements(text);
-    let text = glossary.correct(&text);
+    let matcher = PhoneticMatcher::build(glossary, dictionary);
+    let text = matcher.correct_with_context(&text, None, None);
     arabicize_spoken_number_text(&text)
 }
 

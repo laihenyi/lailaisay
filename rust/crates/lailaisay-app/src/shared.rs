@@ -8,10 +8,12 @@ use lailaisay_core::{
     clean_whisper_tokens, should_skip_llm, whisper_decode_language, CorrectionStore,
     CustomWordDictionary, LailaisaySettings, PhoneticGlossary,
 };
-use lailaisay_stt::{open_backend, BackendKind, Transcriber};
+use lailaisay_stt::{open_backend, BackendKind, TranscribeOptions, Transcriber};
 
 use crate::models::resolve_whisper_model;
-use crate::pipeline::{open_stt, run_edit_pipeline, run_text_pipeline, whisper_prompt, AppContext};
+use crate::pipeline::{
+    open_stt, run_edit_pipeline, run_text_pipeline, whisper_prompt, whisper_vocabulary, AppContext,
+};
 
 pub enum Work {
     Transcribe(Vec<f32>),
@@ -264,9 +266,16 @@ pub fn spawn_worker(shared: Arc<Mutex<SharedState>>, rx: mpsc::Receiver<Work>) {
                             (g.stt.clone(), g.app_context())
                         };
                         let prompt = whisper_prompt(&ctx);
+                        let vocab = whisper_vocabulary(&ctx);
                         let lang = whisper_decode_language(&ctx.settings);
                         let instruction = if let Some(stt) = stt {
-                            match stt.transcribe_pcm16k(&pcm, lang.as_deref(), prompt.as_deref()) {
+                            let opts = TranscribeOptions {
+                                language: lang.as_deref(),
+                                initial_prompt: prompt.as_deref(),
+                                vocabulary: &vocab,
+                                allow_beam_rescore: false,
+                            };
+                            match stt.transcribe_pcm16k_with(&pcm, &opts) {
                                 Ok(t) => t.text,
                                 Err(e) => {
                                     tracing::error!("stt: {e}");
@@ -310,12 +319,19 @@ pub fn spawn_worker(shared: Arc<Mutex<SharedState>>, rx: mpsc::Receiver<Work>) {
                             (g.stt.clone(), g.app_context(), g.stt_is_placeholder(), load_ms)
                         };
                         let prompt = whisper_prompt(&ctx);
+                        let vocab = whisper_vocabulary(&ctx);
                         let lang = whisper_decode_language(&ctx.settings);
                         let stats =
                             lailaisay_stt::pcm_stats(&pcm, lailaisay_stt::WHISPER_SAMPLE_RATE);
                         let stt_started = std::time::Instant::now();
                         let transcript = if let Some(stt) = stt {
-                            match stt.transcribe_pcm16k(&pcm, lang.as_deref(), prompt.as_deref()) {
+                            let opts = TranscribeOptions {
+                                language: lang.as_deref(),
+                                initial_prompt: prompt.as_deref(),
+                                vocabulary: &vocab,
+                                allow_beam_rescore: false,
+                            };
+                            match stt.transcribe_pcm16k_with(&pcm, &opts) {
                                 Ok(t) => t,
                                 Err(e) => {
                                     tracing::error!("stt: {e}");

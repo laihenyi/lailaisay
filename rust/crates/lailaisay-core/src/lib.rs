@@ -25,8 +25,9 @@ pub use corrections::{
     LEARNING_THRESHOLD,
 };
 pub use custom_words::{
-    is_unsafe_digit_list_to_punctuation, CustomWordDictionary, CustomWordEntry,
-    DictionaryMergeStats, EntrySource, EntryType,
+    estimate_whisper_tokens, is_unsafe_digit_list_to_punctuation, CustomWordDictionary,
+    CustomWordEntry, DictionaryMergeStats, EntrySource, EntryType, VocabSelectionContext,
+    POLISH_VOCAB_MAX_TERMS, WHISPER_PROMPT_MAX_TERMS, WHISPER_PROMPT_TOKEN_BUDGET,
 };
 pub use error::LailaisayError;
 pub use eval::{
@@ -53,16 +54,21 @@ pub use paths::{
     remapped_macwhisper_weak_model, remapped_selected_whisper_model, settings_path,
     windows_app_data_dir_from, LEGACY_MACOS_SUPPORT_NAME, MACOS_BUNDLE_ID, WINDOWS_APP_DIR,
 };
-pub use phonetic::PhoneticGlossary;
+pub use phonetic::{
+    char_phonetic_distance, coarse_fuzzy_syllable, syllable_phonetic_distance,
+    zh_tw_pinyin_readings, PhoneticGlossary, PhoneticMatcher, PhoneticUnit, TermOrigin,
+    HIGH_CONFIDENCE_THRESHOLD, LOW_CONFIDENCE_THRESHOLD,
+};
 pub use pipeline::{
     apply_post_llm_terms, assemble_dictate_user_message, build_ask_prompt, build_edit_prompt,
     build_enhancement_prompt, build_enhancement_prompt_ex, effective_output_language,
     llm_rejected_as_translation, needs_mixed_language_preserve, polish_few_shot_enabled,
-    post_process, prepare_dictate_text, should_skip_llm, should_translate_output,
-    structure_spoken_lists, whisper_decode_language, whisper_initial_prompt,
-    EnhancementPromptOptions, PostProcessOptions, LANGUAGE_LOCK_SUFFIX, LLM_MIN_CHARS,
-    MIXED_LANGUAGE_PRESERVE, POLISH_FEWSHOT_ZH, RAW_TRANSCRIPT_CLOSE, RAW_TRANSCRIPT_OPEN,
-    RAW_TRANSCRIPT_PREAMBLE, WHISPER_EN_DIGIT_PROMPT, WHISPER_ZH_DIGIT_PROMPT,
+    post_process, post_process_with_context, prepare_dictate_text, should_skip_llm,
+    should_translate_output, structure_spoken_lists, whisper_decode_language,
+    whisper_initial_prompt, whisper_initial_prompt_with_budget, EnhancementPromptOptions,
+    PostProcessOptions, LANGUAGE_LOCK_SUFFIX, LLM_MIN_CHARS, MIXED_LANGUAGE_PRESERVE,
+    POLISH_FEWSHOT_ZH, RAW_TRANSCRIPT_CLOSE, RAW_TRANSCRIPT_OPEN, RAW_TRANSCRIPT_PREAMBLE,
+    WHISPER_EN_DIGIT_PROMPT, WHISPER_ZH_DIGIT_PROMPT,
 };
 pub use punctuation::{
     punctuated_text, sanitize_transcription_segments, TranscriptionSegment, UncertainSpan,
