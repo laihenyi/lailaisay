@@ -168,6 +168,39 @@ def verify_pkg_min_macos!(pkg_path)
                  "請重新執行 ./scripts/package-macos-app.sh --app-store。")
 end
 
+# 列出資料夾內每個 dylib（略過 symlink）各架構中 minos 高於 expected 的項目。
+# vtool 讀不出 minos 也算違規，不可當成通過。
+def dylib_minos_violations(dir, expected)
+  limit = Gem::Version.new(expected)
+  out = []
+  Dir.glob(File.join(dir, "*.dylib")).sort.each do |f|
+    next if File.symlink?(f)
+
+    archs = `lipo -archs "#{f}" 2>/dev/null`.split
+    archs = [nil] if archs.empty?
+    archs.each do |a|
+      flag = a ? "-arch #{a}" : ""
+      minos = `vtool #{flag} -show-build "#{f}" 2>/dev/null`[/minos\s+([\d.]+)/, 1]
+      label = "#{File.basename(f)} #{a || '?'} minos=#{minos || '讀不出'}"
+      out << label if minos.nil? || Gem::Version.new(minos) > limit
+    end
+  end
+  out
+end
+
+# App 本體寫 13.0、但 C++ dylib 繼承建置機版本（曾出現 minos 27.2）時，只看 Info.plist 抓不到。
+def verify_pkg_dylib_minos!(pkg_path)
+  expected = local_min_macos
+  bad = with_expanded_pkg_app(pkg_path) do |app|
+    dylib_minos_violations(File.join(app, "Contents", "Frameworks"), expected)
+  end
+  UI.user_error!("讀不出 #{pkg_path} 內的 dylib 資訊，無法核對最低系統版本。") if bad.nil?
+  return if bad.empty?
+
+  UI.user_error!("pkg 內有 dylib 的 minos 高於 #{expected}：#{bad.join('、')}。" \
+                 "請用 MACOSX_DEPLOYMENT_TARGET=#{expected} 重新編譯後再打包。")
+end
+
 # 包裝上傳動作：回報失敗時，若 ASC 確實收到該 build 就視為成功。
 # 上傳前先記錄該 build 是否已存在，避免把「上傳前就有的舊 build」誤當成本次成果。
 def upload_verified(build_number, **_options)
@@ -409,6 +442,7 @@ platform :mac do
     UI.user_error!("Missing #{PKG_PATH}") unless File.exist?(PKG_PATH)
     verify_pkg_version!(PKG_PATH)
     verify_pkg_min_macos!(PKG_PATH)
+    verify_pkg_dylib_minos!(PKG_PATH)
     upload_verified(local_build_number) do
       upload_to_testflight(
         api_key: api_key,
@@ -428,6 +462,7 @@ platform :mac do
     UI.user_error!("Missing #{PKG_PATH}") unless File.exist?(PKG_PATH)
     verify_pkg_version!(PKG_PATH)
     verify_pkg_min_macos!(PKG_PATH)
+    verify_pkg_dylib_minos!(PKG_PATH)
     upload_verified(local_build_number) do
       upload_to_app_store(
         api_key: api_key,

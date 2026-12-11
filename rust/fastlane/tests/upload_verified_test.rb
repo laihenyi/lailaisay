@@ -191,5 +191,31 @@ $fake_min = ''
 expect_raise('P3 讀不到最低系統版本時中止', '最低系統版本') { verify_pkg_min_macos!('x.pkg') }
 define_method(:pkg_versions, real_pkg_versions)
 
+# D1-D3：Frameworks 內任何 dylib 的 minos 高於 Info.plist 的最低系統版本都要被抓到。
+# 用 clang 現場編兩個小 dylib（minos 13.0 與 14.0）；沒有 clang 時標示 SKIP。
+require 'tmpdir'
+if system('which clang >/dev/null 2>&1')
+  Dir.mktmpdir('dylibs') do |d|
+    File.write(File.join(d, 'a.c'), 'int f(void){return 1;}')
+    system('clang', '-dynamiclib', '-mmacosx-version-min=13.0', File.join(d, 'a.c'), '-o', File.join(d, 'libok.dylib'))
+    begin
+      bad = dylib_minos_violations(d, '13.0')
+      bad.empty? ? pass('D1 minos 等於 13.0 時沒有違規') : fail('D1 minos 等於 13.0 時沒有違規', bad.inspect)
+    rescue NoMethodError, NameError => e
+      fail('D1 minos 等於 13.0 時沒有違規', e.message)
+    end
+    system('clang', '-dynamiclib', '-mmacosx-version-min=14.0', File.join(d, 'a.c'), '-o', File.join(d, 'libhigh.dylib'))
+    bad = (dylib_minos_violations(d, '13.0') rescue [])
+    bad.any? { |l| l.include?('libhigh.dylib') && l.include?('14.0') } && bad.none? { |l| l.include?('libok.dylib') } ?
+      pass('D2 minos 14.0 的 dylib 被列為違規') : fail('D2 minos 14.0 的 dylib 被列為違規', bad.inspect)
+  end
+else
+  puts 'SKIP  D1/D2 沒有 clang'
+  $skips += 2
+end
+expect_raise('D3 pkg 內 dylib minos 檢查：無法展開時中止', '讀不出') do
+  Tempfile.create(['notapkg', '.pkg']) { |f| f.write('x'); f.flush; verify_pkg_dylib_minos!(f.path) }
+end
+
 puts "\n#{$checks - $failures}/#{$checks} passed#{$skips.zero? ? '' : " (#{$skips} skipped)"}"
 exit($failures.zero? ? 0 : 1)
