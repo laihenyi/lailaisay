@@ -1,7 +1,7 @@
 lailaisay is a menu-bar dictation tool. Hold a hotkey, speak, and release: speech recognition runs on your Mac, the text lands on the clipboard, and ⌘V pastes it into any app.
 
 Features
-• Fully offline speech recognition: Qwen3-ASR (fast recommended default), Whisper (tiny to large-v3-turbo), and Breeze-ASR-25 (Taiwan Mandarin & code-switching), accelerated with Metal on Apple Silicon. Audio never leaves your computer.
+• Fully offline speech recognition: Cohere Transcribe 2.0 (recommended default), Qwen3-ASR, Whisper (tiny to large-v3-turbo), and Breeze-ASR-25 (Taiwan Mandarin & code-switching), accelerated with Metal on Apple Silicon. Audio never leaves your computer.
 • Built for Traditional Chinese: zero-loss capture with adaptive VAD, Taiwan-style characters, pause punctuation, number and list shaping, and filler-word removal. English and mixed-language input work too.
 • Continuous local learning: Taiwan-Mandarin phonetic and heteronym correction, dynamic vocabulary biasing, and a built-in Quick-Fix card to correct the last utterance, teach new terms immediately, or block unwanted rules.
 • Configurable hotkey with hold-to-talk and double-tap lock.
@@ -13,4 +13,4 @@ How it works
 4. Press ⌘V in any text field
 
 Privacy
-Speech recognition and dictionary learning run entirely on your Mac. No recording and no text is ever sent to any AI service; the only network connection this app makes is downloading speech model files (Qwen3-ASR, Whisper, or Breeze-ASR-25) from Hugging Face.
+Speech recognition and dictionary learning run entirely on your Mac. No recording and no text is ever sent to any AI service; the only network connection this app makes is downloading speech model files (Cohere Transcribe, Qwen3-ASR, Whisper, or Breeze-ASR-25) from Hugging Face.
