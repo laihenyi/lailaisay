@@ -139,6 +139,8 @@ enum BackendArg {
     Qwen,
     /// Breeze-ASR-25 GGUF via transcribe.cpp (macOS, `--features qwen`).
     Breeze,
+    /// Cohere Transcribe GGUF via transcribe.cpp (macOS, `--features qwen`).
+    Cohere,
 }
 
 #[tokio::main]
@@ -286,7 +288,9 @@ fn open_stt(
         BackendArg::Dummy => Ok(open_backend(BackendKind::Dummy, model, sidecar)?),
         BackendArg::Whisper => Ok(open_backend(BackendKind::Whisper, model, sidecar)?),
         BackendArg::Qwen => Ok(open_backend(BackendKind::Qwen, model, sidecar)?),
-        BackendArg::Breeze => Ok(open_backend(BackendKind::TranscribeCpp, model, sidecar)?),
+        BackendArg::Breeze | BackendArg::Cohere => {
+            Ok(open_backend(BackendKind::TranscribeCpp, model, sidecar)?)
+        }
     }
 }
 

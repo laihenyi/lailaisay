@@ -20,6 +20,43 @@ pub struct TranscribeCppTranscriber {
     session: Mutex<Session>,
     backend: String,
     is_breeze: bool,
+    /// Log tag and device-note name of the loaded family.
+    family: ModelFamily,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModelFamily {
+    Qwen3Asr,
+    Breeze,
+    Cohere,
+}
+
+impl ModelFamily {
+    fn of(path: &Path) -> Self {
+        if crate::is_breeze_asr_gguf_model(path) {
+            Self::Breeze
+        } else if crate::is_cohere_transcribe_gguf_model(path) {
+            Self::Cohere
+        } else {
+            Self::Qwen3Asr
+        }
+    }
+
+    fn log_tag(self) -> &'static str {
+        match self {
+            Self::Qwen3Asr => "qwen3-asr",
+            Self::Breeze => "breeze-asr-25",
+            Self::Cohere => "cohere-transcribe",
+        }
+    }
+
+    fn display_name(self) -> &'static str {
+        match self {
+            Self::Qwen3Asr => "Qwen3-ASR",
+            Self::Breeze => "Breeze-ASR-25",
+            Self::Cohere => "Cohere Transcribe",
+        }
+    }
 }
 
 /// Backward-compatible type alias.
@@ -28,7 +65,8 @@ pub type QwenTranscriber = TranscribeCppTranscriber;
 impl TranscribeCppTranscriber {
     pub fn load(path: &Path) -> Result<Self> {
         let started = std::time::Instant::now();
-        let is_breeze = crate::is_breeze_asr_gguf_model(path);
+        let family = ModelFamily::of(path);
+        let is_breeze = family == ModelFamily::Breeze;
         let model = Model::load(path).map_err(error)?;
         let session = model.session().map_err(error)?;
         let backend = format!("{:?}", model.backend());
@@ -38,7 +76,7 @@ impl TranscribeCppTranscriber {
         let _ = session.run(&silence, &RunOptions::default());
         eprintln!(
             "[lailaisay-stt] {} load {} backend={backend} in {:.2}s",
-            if is_breeze { "breeze-asr-25" } else { "qwen3-asr" },
+            family.log_tag(),
             path.display(),
             started.elapsed().as_secs_f64()
         );
@@ -47,18 +85,14 @@ impl TranscribeCppTranscriber {
             session: Mutex::new(session),
             backend,
             is_breeze,
+            family,
         })
     }
 }
 
 impl Transcriber for TranscribeCppTranscriber {
     fn device_note(&self) -> Option<String> {
-        let name = if self.is_breeze {
-            "Breeze-ASR-25"
-        } else {
-            "Qwen3-ASR"
-        };
-        Some(format!("{name} · {}", self.backend))
+        Some(format!("{} · {}", self.family.display_name(), self.backend))
     }
 
     fn transcribe_pcm16k(
@@ -106,7 +140,7 @@ impl Transcriber for TranscribeCppTranscriber {
             .filter(|l| !l.is_empty());
         if self.is_breeze {
             // Breeze-ASR-25 is Whisper-large-v2 architecture inside transcribe.cpp.
-            // transcribe-cpp 0.3.1 forbids combining WhisperRunOptions::initial_prompt
+            // transcribe-cpp forbids combining WhisperRunOptions::initial_prompt
             // with RunOptions::prompt/vocabulary, so leave prompt/vocabulary unset here.
             options.family = Some(RunExtension::Whisper(WhisperRunOptions {
                 initial_prompt: initial_prompt
@@ -193,11 +227,7 @@ impl Transcriber for TranscribeCppTranscriber {
         };
         eprintln!(
             "[lailaisay-stt] {} inference {:.3}s segments={} vocab={}",
-            if self.is_breeze {
-                "breeze-asr-25"
-            } else {
-                "qwen3-asr"
-            },
+            self.family.log_tag(),
             started.elapsed().as_secs_f64(),
             segments.len(),
             options.vocabulary.len()

@@ -10,7 +10,8 @@ Press-and-hold a hotkey to transcribe your voice locally and paste the result wh
 
 - **完全本機語音辨識**：錄音與文字辨識在你的電腦上完成，不需要帳號，無追蹤或分析。
 - **多引擎與模型自由切換**：
-  - **Qwen3-ASR（1.7B Q4 / 0.6B Q8，macOS 推薦預設）**：速度快、台灣中文與中英夾雜表現優秀，透過 `transcribe.cpp` + Metal 在本機運行。
+  - **Cohere Transcribe 2.0（Q8，約 2.4 GB，macOS 推薦預設）**：本機 7 句真實錄音字錯率與 Qwen3-ASR 打平（約 4.8%），首次載入較慢（約 6 秒）、記憶體多約 1 GB；使用第三方轉檔的 GGUF（Glimpse-Dictation），透過 `transcribe.cpp` + Metal 在本機運行。
+  - **Qwen3-ASR（1.7B Q4 / 0.6B Q8）**：速度快、台灣中文與中英夾雜表現優秀，記憶體較省；可在設定中切換。
   - **Breeze-ASR-25（MediaTek Research，Apache 2.0，macOS 選用）**：針對台灣華語與中英混講微調的 GGUF 模型。
   - **Whisper（tiny / base / small / medium / large-v3 / large-v3-turbo）**：跨平台通用；macOS 使用 Metal，Windows 自動偵測 Vulkan GPU 並在需要時無縫回退至 AVX2 / CPU。
 - **靜音防護與高精準音訊管線**：前置緩衝防吃字、尾音保留、純 Rust 語音活動偵測（VAD）避免按鍵停頓時誤把提示字庫傾倒出來，並支援低信心片段的 Beam Search 二次確認。
@@ -27,7 +28,7 @@ Press-and-hold a hotkey to transcribe your voice locally and paste the result wh
 ### macOS
 
 - **Mac App Store 版**：在 Mac App Store 安裝 `lailaisay`。僅需麥克風權限；預設按住 `⌘⇧Space` 說話，放開後自動複製到剪貼簿，按 `⌘V` 貼上。
-- **直接下載版（Developer ID）**：啟動後依「首次使用引導」下載推薦語音模型（預設 `Qwen3-ASR 1.7B Q4`）並授權**麥克風**與**輔助使用**（必要時加上輸入監控），按住熱鍵說話放開即可自動貼入前景視窗。
+- **直接下載版（Developer ID）**：啟動後依「首次使用引導」下載推薦語音模型（預設 `Cohere Transcribe 2.0 Q8`，約 2.4 GB）並授權**麥克風**與**輔助使用**（必要時加上輸入監控），按住熱鍵說話放開即可自動貼入前景視窗。
 
 ### Windows
 

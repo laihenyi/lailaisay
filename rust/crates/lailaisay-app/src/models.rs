@@ -62,9 +62,16 @@ pub const CATALOG: &[CatalogEntry] = &[
         min_bytes: 500_000_000,
     },
     CatalogEntry {
+        id: "cohere-transcribe-2.0",
+        filename: "cohere-transcribe-2.0-Q8_0.gguf",
+        label: "Cohere Transcribe 2.0 Q8 · 準確（推薦）",
+        size_hint: "~2.4 GB",
+        min_bytes: 2_000_000_000,
+    },
+    CatalogEntry {
         id: "qwen3-asr-1.7b",
         filename: "Qwen3-ASR-1.7B-Q4_K_M.gguf",
-        label: "Qwen3-ASR 1.7B Q4 · 準確、快（推薦）",
+        label: "Qwen3-ASR 1.7B Q4 · 準確、快",
         size_hint: "~1.3 GB",
         min_bytes: 1_000_000_000,
     },
@@ -167,6 +174,9 @@ pub fn catalog_url(entry: &CatalogEntry) -> String {
     if let Some(url) = breeze_catalog_url(entry) {
         return url;
     }
+    if let Some(url) = cohere_catalog_url(entry) {
+        return url;
+    }
     let base = std::env::var("TOK_WHISPER_MODEL_BASE_URL")
         .ok()
         .filter(|s| !s.is_empty())
@@ -193,6 +203,18 @@ fn breeze_catalog_url(entry: &CatalogEntry) -> Option<String> {
     }
     Some(format!(
         "https://huggingface.co/handy-computer/Breeze-ASR-25-gguf/resolve/main/{}",
+        entry.filename
+    ))
+}
+
+/// Cohere Transcribe 2.0 GGUF (Q8_0) as converted by Glimpse-Dictation, a third-party
+/// conversion of Cohere's BF16 weights for transcribe.cpp (architecture `cohere_v2`).
+fn cohere_catalog_url(entry: &CatalogEntry) -> Option<String> {
+    if !lailaisay_stt::is_cohere_transcribe_gguf_model(Path::new(entry.filename)) {
+        return None;
+    }
+    Some(format!(
+        "https://huggingface.co/Glimpse-Dictation/Cohere-Transcribe-2.0-gguf/resolve/main/{}",
         entry.filename
     ))
 }
@@ -315,6 +337,7 @@ pub fn friendly_model_label(model: &FoundModel) -> String {
         "ggml-medium.bin" => "Medium · 較高品質",
         "ggml-large-v3.bin" => "Large v3 · 高品質",
         "ggml-large-v3-turbo.bin" => "Large v3 Turbo · 高品質、較快速",
+        "cohere-transcribe-2.0-Q8_0.gguf" => "Cohere Transcribe 2.0 Q8 · 準確",
         "Qwen3-ASR-1.7B-Q4_K_M.gguf" => "Qwen3-ASR 1.7B Q4 · 準確、快",
         "Qwen3-ASR-1.7B-Q8_0.gguf" => "Qwen3-ASR 1.7B Q8",
         "Qwen3-ASR-0.6B-Q8_0.gguf" => "Qwen3-ASR 0.6B Q8 · 最快",
@@ -550,6 +573,7 @@ mod tests {
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut qwen = 0;
         let mut breeze = 0;
+        let mut cohere = 0;
         for entry in CATALOG {
             let url = catalog_url(entry);
             if lailaisay_stt::is_qwen_asr_model(Path::new(entry.filename)) {
@@ -566,12 +590,35 @@ mod tests {
                         && url.ends_with(entry.filename),
                     "{url}"
                 );
+            } else if lailaisay_stt::is_cohere_transcribe_gguf_model(Path::new(entry.filename)) {
+                cohere += 1;
+                assert!(
+                    url.contains("huggingface.co/Glimpse-Dictation/Cohere-Transcribe-2.0-gguf")
+                        && url.ends_with(entry.filename),
+                    "{url}"
+                );
             } else {
                 assert!(url.contains("ggerganov/whisper.cpp"), "{url}");
             }
         }
         assert_eq!(qwen, 4);
         assert_eq!(breeze, 2);
+        assert_eq!(cohere, 1);
+    }
+
+    #[test]
+    fn cohere_catalog_entry_is_hidden_without_transcribe_cpp_and_has_a_size_floor() {
+        let c = catalog_by_id("cohere-transcribe-2.0").expect("cohere entry");
+        assert_eq!(c.filename, "cohere-transcribe-2.0-Q8_0.gguf");
+        // The real file is 2.35 GB; a truncated download must not count as installed.
+        assert!(c.min_bytes >= 2_000_000_000, "{}", c.min_bytes);
+        assert_eq!(
+            visible_catalog().any(|e| e.id == c.id),
+            lailaisay_stt::transcribe_cpp_supported()
+        );
+        // Only one entry carries the recommendation label.
+        assert_eq!(CATALOG.iter().filter(|e| e.label.contains("推薦")).count(), 1);
+        assert!(c.label.contains("推薦"));
     }
 
     #[test]

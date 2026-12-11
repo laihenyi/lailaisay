@@ -128,7 +128,7 @@ pub fn needs_wizard(platform: Platform, probe: &Probe, trial_pending: bool) -> b
 
 pub fn recommended_model_id() -> &'static str {
     if lailaisay_stt::qwen_supported() {
-        "qwen3-asr-1.7b"
+        "cohere-transcribe-2.0"
     } else {
         "large-v3-turbo"
     }
@@ -264,7 +264,7 @@ mod tests {
         assert!(crate::models::visible_catalog().any(|e| e.id == id));
         assert!(crate::models::visible_catalog().any(|e| e.id == SMALL_MODEL_ID));
         if lailaisay_stt::qwen_supported() {
-            assert_eq!(id, "qwen3-asr-1.7b");
+            assert_eq!(id, "cohere-transcribe-2.0");
         } else {
             assert_eq!(id, "large-v3-turbo");
         }

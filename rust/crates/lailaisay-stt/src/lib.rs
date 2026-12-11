@@ -72,9 +72,22 @@ pub fn is_breeze_asr_gguf_model(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Any model file loaded via the bundled `transcribe.cpp` runtime (Qwen3-ASR or Breeze-ASR-25 GGUF).
+/// Cohere Transcribe GGUF files for transcribe.cpp (`cohere-transcribe-2.0-Q8_0.gguf`,
+/// architecture `cohere_v2`, needs transcribe-cpp >= 0.6).
+pub fn is_cohere_transcribe_gguf_model(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| {
+            let n = n.to_ascii_lowercase();
+            n.starts_with("cohere-transcribe") && n.ends_with(".gguf")
+        })
+        .unwrap_or(false)
+}
+
+/// Any model file loaded via the bundled `transcribe.cpp` runtime (Qwen3-ASR, Breeze-ASR-25
+/// or Cohere Transcribe GGUF).
 pub fn is_transcribe_cpp_model(path: &Path) -> bool {
-    is_qwen_asr_model(path) || is_breeze_asr_gguf_model(path)
+    is_qwen_asr_model(path) || is_breeze_asr_gguf_model(path) || is_cohere_transcribe_gguf_model(path)
 }
 
 #[derive(Debug, Error)]
@@ -243,7 +256,9 @@ impl BackendKind {
             "dummy" | "fixture" => Some(Self::Dummy),
             "whisper" | "whisper.cpp" | "whisper-cpp" => Some(Self::Whisper),
             "qwen" | "qwen3-asr" => Some(Self::Qwen),
-            "breeze" | "breeze-asr" | "transcribe-cpp" => Some(Self::TranscribeCpp),
+            "breeze" | "breeze-asr" | "cohere" | "cohere-transcribe" | "transcribe-cpp" => {
+                Some(Self::TranscribeCpp)
+            }
             _ => None,
         }
     }
@@ -259,7 +274,7 @@ pub fn open_backend(
         BackendKind::Dummy => Ok(Box::new(dummy::DummyTranscriber::new(sidecar_root))),
         BackendKind::Qwen | BackendKind::TranscribeCpp => {
             let path = model.ok_or_else(|| {
-                SttError::Whisper("pass --model / path to a Qwen3-ASR or Breeze-ASR-25 .gguf file".into())
+                SttError::Whisper("pass --model / path to a Qwen3-ASR, Breeze-ASR-25 or Cohere Transcribe .gguf file".into())
             })?;
             open_qwen(path)
         }
@@ -306,7 +321,7 @@ fn open_qwen(_path: &Path) -> Result<Box<dyn Transcriber>> {
 pub fn backend_for_model(path: &Path) -> BackendKind {
     if is_qwen_asr_model(path) {
         BackendKind::Qwen
-    } else if is_breeze_asr_gguf_model(path) {
+    } else if is_breeze_asr_gguf_model(path) || is_cohere_transcribe_gguf_model(path) {
         BackendKind::TranscribeCpp
     } else {
         BackendKind::Whisper
@@ -455,6 +470,34 @@ mod timestamp_tests {
         );
         assert_eq!(
             crate::BackendKind::parse("breeze"),
+            Some(crate::BackendKind::TranscribeCpp)
+        );
+    }
+
+    #[test]
+    fn cohere_transcribe_models_are_routed_to_transcribe_cpp_by_file_name() {
+        use std::path::Path;
+        assert!(crate::is_cohere_transcribe_gguf_model(Path::new(
+            "/m/cohere-transcribe-2.0-Q8_0.gguf"
+        )));
+        assert!(crate::is_cohere_transcribe_gguf_model(Path::new(
+            "Cohere-Transcribe-2.0-nano-Q8_0.GGUF"
+        )));
+        assert!(!crate::is_cohere_transcribe_gguf_model(Path::new(
+            "cohere-transcribe-2.0.safetensors"
+        )));
+        assert!(!crate::is_cohere_transcribe_gguf_model(Path::new(
+            "Qwen3-ASR-1.7B-Q4_K_M.gguf"
+        )));
+        assert!(crate::is_transcribe_cpp_model(Path::new(
+            "cohere-transcribe-2.0-Q8_0.gguf"
+        )));
+        assert_eq!(
+            crate::backend_for_model(Path::new("cohere-transcribe-2.0-Q8_0.gguf")),
+            crate::BackendKind::TranscribeCpp
+        );
+        assert_eq!(
+            crate::BackendKind::parse("cohere"),
             Some(crate::BackendKind::TranscribeCpp)
         );
     }

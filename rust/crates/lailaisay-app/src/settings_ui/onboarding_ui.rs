@@ -327,7 +327,7 @@ mod tests {
         theme::apply_visuals(&ctx);
         let mut form = SettingsForm::from_settings(&LailaisaySettings::default());
         form.downloading = true;
-        form.download_message = "正在下載 Qwen3-ASR 1.7B Q4（推薦）…".into();
+        form.download_message = "正在下載 Cohere Transcribe 2.0 Q8（推薦）…".into();
         form.download_progress = Some(crate::models::DownloadProgress {
             done: 650_000_000,
             total: Some(1_300_000_000),
