@@ -67,17 +67,13 @@ end
 #    導致成功上傳被回報成失敗、lane 以 exit 1 結束（PilotApp 已實測，見該 repo
 #    ios/fastlane/Fastfile）。因此上傳結果改以 ASC 上是否真的出現該 build 號為準。
 
+def asc_mac_builds(app = asc_app!)
+  app.get_builds(filter: { "preReleaseVersion.platform" => "MAC_OS" })
+end
+
 # 回傳 true / false；查詢本身失敗時回 nil（「無法確認」不可當成「不存在」）
 def asc_build_present?(build_number)
-  require "spaceship"
-  Spaceship::ConnectAPI.token = Spaceship::ConnectAPI::Token.create(
-    key_id: KEY_ID, issuer_id: ISSUER_ID, filepath: KEY_PATH
-  )
-  app = Spaceship::ConnectAPI::App.find(BUNDLE_ID)
-  return nil unless app
-
-  builds = app.get_builds(filter: { "preReleaseVersion.platform" => "MAC_OS" })
-  builds.any? { |b| b.version.to_s == build_number.to_s }
+  asc_mac_builds.any? { |b| b.version.to_s == build_number.to_s }
 rescue StandardError => e
   UI.important("查詢 ASC build 清單失敗（#{e.message.lines.first&.strip}），無法據此判斷上傳結果。")
   nil
@@ -108,7 +104,7 @@ end
 # 讀出 pkg 內 .app 的版本資訊。pkg 是 fastlane 之外打包的，這裡直接看產物，
 # 而不是相信來源檔（來源改了但沒重新打包時，兩者會不一致）。
 # 回傳 { build:, version: }；展開或讀取失敗時回 nil。
-def pkg_versions(pkg_path)
+def with_expanded_pkg_app(pkg_path)
   Dir.mktmpdir("pkgverify") do |dir|
     # pkgutil --expand-full 要求目的路徑不存在（已存在會回 "File exists"），
     # 所以展開到暫存目錄下的子路徑，而不是 dir 本身。
@@ -116,15 +112,24 @@ def pkg_versions(pkg_path)
     ok = system("pkgutil", "--expand-full", pkg_path, dest, out: File::NULL, err: File::NULL)
     return nil unless ok
 
-    # 優先取 Payload 下的主 app：framework 與 helper app 也有 Contents/Info.plist，
-    # 直接抓第一個命中會比對到錯的版本。
-    plist = Dir.glob(File.join(dest, "**", "Payload", "*.app", "Contents", "Info.plist")).first ||
-            Dir.glob(File.join(dest, "**", "Contents", "Info.plist")).first
-    return nil unless plist
+    # 優先取 Payload 下的主 app（framework 與 helper app 也有 Contents/Info.plist）。
+    app = Dir.glob(File.join(dest, "**", "Payload", "*.app")).first ||
+          Dir.glob(File.join(dest, "**", "*.app")).first
+    return nil unless app
+
+    yield app
+  end
+end
+
+def pkg_versions(pkg_path)
+  with_expanded_pkg_app(pkg_path) do |app|
+    plist = File.join(app, "Contents", "Info.plist")
+    return nil unless File.exist?(plist)
 
     {
       build: `/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "#{plist}" 2>/dev/null`.strip,
-      version: `/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "#{plist}" 2>/dev/null`.strip
+      version: `/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "#{plist}" 2>/dev/null`.strip,
+      min_macos: `/usr/libexec/PlistBuddy -c 'Print LSMinimumSystemVersion' "#{plist}" 2>/dev/null`.strip
     }
   end
 end
@@ -150,7 +155,7 @@ end
 
 # 包裝上傳動作：回報失敗時，若 ASC 確實收到該 build 就視為成功。
 # 上傳前先記錄該 build 是否已存在，避免把「上傳前就有的舊 build」誤當成本次成果。
-def upload_verified(build_number, **options)
+def upload_verified(build_number, **_options)
   preexisting = build_number.to_s.empty? ? nil : asc_build_present?(build_number)
   yield
 rescue StandardError => e
@@ -171,8 +176,7 @@ rescue StandardError => e
   when true
     UI.success("✅ ASC 已出現 build #{build_number}：上傳其實成功，忽略 fastlane 的誤報。")
   when false
-    UI.user_error!("build #{build_number} 在等待期間未出現在 ASC，上傳可能失敗（慢時需 10 分鐘以上）。" \
-                   "稍後可執行 fastlane mac check_version 再確認。原始錯誤：#{reason}")
+    UI.user_error!("build #{build_number} 未出現在 ASC，上傳可能失敗（慢時需 10 分鐘以上，可稍後執行 fastlane mac check_version 再確認）。原始錯誤：#{reason}")
   else
     UI.user_error!("無法向 ASC 確認 build #{build_number} 是否存在，請手動核對。原始錯誤：#{reason}")
   end
