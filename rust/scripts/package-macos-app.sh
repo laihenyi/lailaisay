@@ -465,7 +465,7 @@ if [[ "$ZIP" -eq 1 ]]; then
   ZIP_PATH="$DIST/lailaisay.app.zip"
   rm -f "$ZIP_PATH"
   if command -v ditto >/dev/null 2>&1; then
-    ditto -c -k --keepParent "$APP" "$ZIP_PATH"
+    ditto -c -k --keepParent --norsrc --noextattr --noqtn "$APP" "$ZIP_PATH"
   else
     (cd "$DIST" && zip -qr "lailaisay.app.zip" "lailaisay.app")
   fi

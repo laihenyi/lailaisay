@@ -1,7 +1,7 @@
 lailaisay is a press-and-hold voice dictation utility for macOS. No account or sign-in is required. It is a menu bar app (LSUIElement) with a Dock icon; the settings window opens from the menu bar icon → 開啟設定 (Settings) or 修正上一句並學習… (Quick-Fix last utterance), or from the setup wizard on first launch.
 
-CHANGES IN VERSION 1.4.1 (BUILD 11)
-- The app is now a universal binary (arm64 + x86_64): the executable and the bundled transcribe.cpp / ggml dylibs contain both slices, built with a macOS 13.0 deployment target. On Intel Macs the wizard recommends Qwen3-ASR 0.6B instead of Cohere Transcribe 2.0. No other behavior changes from build 10.
+CHANGES IN VERSION 1.4.1 (BUILD 12)
+- The app is now a universal binary (arm64 + x86_64): the executable and the bundled transcribe.cpp / ggml dylibs contain both slices, built with a macOS 13.0 deployment target. The wizard recommends Cohere Transcribe 2.0 on both architectures. No other behavior changes from build 10.
 - The recommended default on-device speech model is now Cohere Transcribe 2.0 (Q8_0 GGUF, about 2.4 GB), run by the same bundled transcribe.cpp runtime (upgraded to 0.6.0) that already runs Qwen3-ASR and Breeze-ASR-25. It is downloaded once, on the user's request, from huggingface.co (Glimpse-Dictation/Cohere-Transcribe-2.0-gguf); the download size is shown in the wizard before the user starts it. Qwen3-ASR and Breeze-ASR-25 stay available in Settings. The smaller "small" model is still offered in the wizard for a quick test.
 - Fixed a dictionary bug: words that share pinyin but differ in tone (e.g. 時間 / 實踐) are no longer rewritten into each other, and automatic learning no longer stores whole sentences or bulk-imports old history after an upgrade.
 - No new permissions, no new network endpoints, and no third-party AI services: AI polish remains completely absent from this Mac App Store build (removed in build 5), and all learning and optional local corpus storage stays on this Mac.

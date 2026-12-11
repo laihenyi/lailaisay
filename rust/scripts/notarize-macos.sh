@@ -234,8 +234,17 @@ echo "spctl assess OK."
 
 if [[ "$WRITE_ZIP" -eq 1 ]]; then
   rm -f "$NOTARIZED_ZIP"
-  ditto -c -k --keepParent "$APP" "$NOTARIZED_ZIP"
-  echo "Wrote $NOTARIZED_ZIP"
+  # --norsrc/--noextattr/--noqtn: no AppleDouble "._*" entries. Plain unzip would extract them
+  # into the bundle, break the code signature and macOS would report "damaged".
+  ditto -c -k --keepParent --norsrc --noextattr --noqtn "$APP" "$NOTARIZED_ZIP"
+  if unzip -Z1 "$NOTARIZED_ZIP" | grep -qE '(^|/)\._|__MACOSX'; then
+    fail "notarized zip contains AppleDouble entries"
+  fi
+  CHECK_DIR="$(mktemp -d)"
+  unzip -q "$NOTARIZED_ZIP" -d "$CHECK_DIR"
+  codesign --verify --deep --strict "$CHECK_DIR"/*.app || fail "plain unzip breaks the signature"
+  rm -rf "$CHECK_DIR"
+  echo "Wrote $NOTARIZED_ZIP (plain-unzip signature check passed)"
 fi
 
 echo
