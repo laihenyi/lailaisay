@@ -99,7 +99,7 @@ end
 
 # T2：上傳失敗且 ASC 一直沒有該 build -> 仍視為失敗
 reset(present: false, wait: false)
-expect_raise('T2 ASC 沒有 build 時仍視為失敗', '確實失敗') { do_upload }
+expect_raise('T2 ASC 沒有 build 時仍視為失敗', 'check_version') { do_upload }
 
 # T3：該 build 號上傳前就存在 -> 不能宣稱本次成功
 reset(present: true, wait: true)

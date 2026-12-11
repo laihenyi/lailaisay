@@ -49,8 +49,8 @@ check('W3 查詢失敗 nil -> 回 nil 不猜測', r.nil? && q >= 1, "r=#{r.inspe
 r, _ = run([true])
 check('W4 第一次就有 -> true 且不等待', r == true && $slept == 0, "r=#{r.inspect} slept=#{$slept}")
 
-r, q = run([false] * 20)
-check('W5 預設等待時間至少 3 分鐘', $slept >= 180, "slept=#{$slept}")
+r, q = run([false] * 40)
+check('W5 預設等待時間至少 9 分鐘', $slept >= 540, "slept=#{$slept}")
 
 puts "#{$failures.zero? ? 'ALL PASS' : "#{$failures} FAILED"}"
 exit($failures.zero? ? 0 : 1)

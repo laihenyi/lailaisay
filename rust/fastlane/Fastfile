@@ -83,9 +83,9 @@ rescue StandardError => e
   nil
 end
 
-# ASC 列出新 build 約需 1～10 分鐘（altool 上傳成功後才開始處理），build 尚未出現（false）或查詢暫時
+# ASC 列出新 build 約需 1～10 分鐘（等待上限約 10 分鐘）（altool 上傳成功後才開始處理），build 尚未出現（false）或查詢暫時
 # 失敗（nil）都要重試。回傳 true / false / nil（最後一次仍無法確認）。
-def wait_for_asc_build(build_number, attempts: 12, interval: 20)
+def wait_for_asc_build(build_number, attempts: 30, interval: 20)
   last = nil
   attempts.times do |i|
     last = asc_build_present?(build_number)
@@ -168,7 +168,8 @@ rescue StandardError => e
   when true
     UI.success("✅ ASC 已出現 build #{build_number}：上傳其實成功，忽略 fastlane 的誤報。")
   when false
-    UI.user_error!("build #{build_number} 未出現在 ASC，上傳確實失敗。原始錯誤：#{reason}")
+    UI.user_error!("build #{build_number} 在等待期間未出現在 ASC，上傳可能失敗（慢時需 10 分鐘以上）。" \
+                   "稍後可執行 fastlane mac check_version 再確認。原始錯誤：#{reason}")
   else
     UI.user_error!("無法向 ASC 確認 build #{build_number} 是否存在，請手動核對。原始錯誤：#{reason}")
   end
