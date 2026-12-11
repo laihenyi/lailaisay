@@ -161,7 +161,10 @@ jobs:
           grep -q '去台南。' "$RUNNER_TEMP/lailaisay-macos-smoke.txt"
       - name: Fastlane and release status offline tests
         run: |
-          ruby fastlane/tests/upload_verified_test.rb
+          ruby fastlane/tests/upload_verified_test.rb | tee "$RUNNER_TEMP/fastlane-tests.txt"
+          # D1/D2 (dylib minos) need clang; a silent SKIP would hide a broken guard.
+          grep -q '^PASS  D2' "$RUNNER_TEMP/fastlane-tests.txt"
+          ruby fastlane/tests/wait_for_asc_build_test.rb
           ruby fastlane/tests/validate_release_test.rb
           ruby scripts/tests/release_status_test.rb
       - name: Upload macOS Apple Silicon app
