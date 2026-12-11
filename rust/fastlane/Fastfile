@@ -153,6 +153,21 @@ def verify_pkg_version!(pkg_path)
                  "請改好 macos/Info.plist 後重新執行 ./scripts/package-macos-app.sh --app-store。")
 end
 
+def local_min_macos
+  `/usr/libexec/PlistBuddy -c 'Print LSMinimumSystemVersion' "#{PLIST_PATH}"`.strip
+end
+
+# 通用版的 dylib 靠 MACOSX_DEPLOYMENT_TARGET 與 LSMinimumSystemVersion 對齊；pkg 內的值不同代表
+# 打包環境繼承了建置機版本（曾出現 minos 27.2），使用者可能裝不起來或被擋下。
+def verify_pkg_min_macos!(pkg_path)
+  expected = local_min_macos
+  actual = pkg_versions(pkg_path)&.dig(:min_macos).to_s
+  return if !actual.empty? && actual == expected
+
+  UI.user_error!("pkg 的最低系統版本是「#{actual.empty? ? '讀不出' : actual}」，Info.plist 是 #{expected}。" \
+                 "請重新執行 ./scripts/package-macos-app.sh --app-store。")
+end
+
 # 包裝上傳動作：回報失敗時，若 ASC 確實收到該 build 就視為成功。
 # 上傳前先記錄該 build 是否已存在，避免把「上傳前就有的舊 build」誤當成本次成果。
 def upload_verified(build_number, **_options)
@@ -393,6 +408,7 @@ platform :mac do
     check_version
     UI.user_error!("Missing #{PKG_PATH}") unless File.exist?(PKG_PATH)
     verify_pkg_version!(PKG_PATH)
+    verify_pkg_min_macos!(PKG_PATH)
     upload_verified(local_build_number) do
       upload_to_testflight(
         api_key: api_key,
@@ -411,6 +427,7 @@ platform :mac do
     check_version
     UI.user_error!("Missing #{PKG_PATH}") unless File.exist?(PKG_PATH)
     verify_pkg_version!(PKG_PATH)
+    verify_pkg_min_macos!(PKG_PATH)
     upload_verified(local_build_number) do
       upload_to_app_store(
         api_key: api_key,

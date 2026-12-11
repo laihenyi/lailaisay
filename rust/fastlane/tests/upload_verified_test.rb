@@ -171,5 +171,25 @@ Tempfile.create(['notapkg', '.pkg']) do |f|
   expect_raise('T10 無法展開 pkg 時中止', '讀不出') { verify_pkg_version!(f.path) }
 end
 
+# P1-P3：pkg 的最低系統版本必須等於 Info.plist（通用版靠 13.0 部署目標；不符會讓使用者裝不起來）。
+# 用替身 pkg_versions，不需要真的 pkg。
+real_pkg_versions = method(:pkg_versions)
+define_method(:pkg_versions) { |_p| { build: '12', version: '1.4.1', min_macos: $fake_min } }
+
+$fake_min = local_min_macos
+begin
+  verify_pkg_min_macos!('x.pkg')
+  pass('P1 pkg 最低系統版本與 Info.plist 一致時通過')
+rescue UserError, NoMethodError, NameError => e
+  fail('P1 pkg 最低系統版本與 Info.plist 一致時通過', e.message)
+end
+
+$fake_min = '27.2'
+expect_raise('P2 pkg 最低系統版本不符時中止', '最低系統版本') { verify_pkg_min_macos!('x.pkg') }
+
+$fake_min = ''
+expect_raise('P3 讀不到最低系統版本時中止', '最低系統版本') { verify_pkg_min_macos!('x.pkg') }
+define_method(:pkg_versions, real_pkg_versions)
+
 puts "\n#{$checks - $failures}/#{$checks} passed#{$skips.zero? ? '' : " (#{$skips} skipped)"}"
 exit($failures.zero? ? 0 : 1)
