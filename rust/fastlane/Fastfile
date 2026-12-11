@@ -83,19 +83,22 @@ rescue StandardError => e
   nil
 end
 
-# ASC 列出新 build 約需 1～10 分鐘（等待上限約 10 分鐘）（altool 上傳成功後才開始處理），build 尚未出現（false）或查詢暫時
-# 失敗（nil）都要重試。回傳 true / false / nil（最後一次仍無法確認）。
+# 上傳後 ASC 要處理數分鐘才列出新 build，查到「還沒有（false）」也要重試（修正 2026-11-08 舊版
+# 只在 nil 重試、上傳後 3 秒查無就誤判失敗的缺陷，對齊 PilotApp 2026-11-26 修正）。
+# 回傳 true（出現）/ false（等滿仍沒有）/ nil（全程查詢失敗，無法確認）。
 def wait_for_asc_build(build_number, attempts: 30, interval: 20)
-  last = nil
+  seen_absent = false
   attempts.times do |i|
-    last = asc_build_present?(build_number)
-    return true if last
+    present = asc_build_present?(build_number)
+    return true if present == true
+
+    seen_absent ||= (present == false)
     break if i == attempts - 1
 
     UI.message("ASC 尚未出現 build #{build_number}（#{i + 1}/#{attempts}），#{interval} 秒後重試…")
     sleep(interval)
   end
-  last
+  seen_absent ? false : nil
 end
 
 def local_build_number

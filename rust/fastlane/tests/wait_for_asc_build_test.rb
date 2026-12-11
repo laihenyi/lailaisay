@@ -46,6 +46,9 @@ check('W2 一直 false -> 查滿次數後回 false', r == false && q == 6, "r=#{
 r, q = run([nil], attempts: 6, interval: 20)
 check('W3 查詢失敗 nil -> 回 nil 不猜測', r.nil? && q >= 1, "r=#{r.inspect} q=#{q}")
 
+r, q = run([false, nil, nil, nil, nil, nil], attempts: 6, interval: 20)
+check('W6 曾查到不存在、之後查詢失敗 -> 回 false 而非 nil', r == false && q == 6, "r=#{r.inspect} q=#{q}")
+
 r, _ = run([true])
 check('W4 第一次就有 -> true 且不等待', r == true && $slept == 0, "r=#{r.inspect} slept=#{$slept}")
 
