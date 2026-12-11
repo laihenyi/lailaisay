@@ -5,7 +5,11 @@
 //! lailaisay-owned rewrite using the `pinyin` crate — not a GPL Swift port.
 
 use crate::chinese::is_chinese_character;
-use crate::phonetic::{char_phonetic_distance, zh_tw_pinyin_readings};
+use crate::phonetic::{char_phonetic_distance, tones_agree, zh_tw_pinyin_readings};
+
+/// Longest side (in characters) of a learnable pair. A dictionary term is a word or a short
+/// phrase; anything sentence-sized is a rewrite and must never become a dictionary entry.
+const MAX_LEARNED_UNIT_CHARS: usize = 12;
 
 /// Max Latin/pinyin edit-distance ÷ longer length (typefree `maxLatinDifference`).
 const MAX_LATIN_DIFFERENCE: f64 = 0.5;
@@ -80,6 +84,10 @@ pub fn is_likely_mishearing(old: &str, new: &str) -> bool {
     if old.is_empty() || new.is_empty() || old == new {
         return false;
     }
+    if old.chars().count() > MAX_LEARNED_UNIT_CHARS || new.chars().count() > MAX_LEARNED_UNIT_CHARS
+    {
+        return false;
+    }
     if is_style_rewrite_pair(old, new) || is_calendar_or_numeral_swap(old, new) {
         return false;
     }
@@ -105,7 +113,7 @@ pub fn is_likely_mishearing(old: &str, new: &str) -> bool {
                 continue;
             }
             changed = true;
-            if is_meaningful_homophone(x.ch, y.ch) {
+            if is_meaningful_homophone(x.ch, y.ch) || !tones_agree(&[x.ch], &[y.ch]) {
                 return false;
             }
             if char_phonetic_distance(x.ch, y.ch) > 0.35 {
@@ -247,5 +255,26 @@ mod tests {
         assert!(!is_likely_mishearing("禮拜四", "禮拜五"));
         assert!(!is_likely_mishearing("三月", "四月"));
         assert!(!is_likely_mishearing("十個", "四個"));
+    }
+
+    #[test]
+    fn rejects_same_syllable_swaps_that_change_the_tone() {
+        // 時間 shí jiān / 實踐 shí jiàn: AI polish once rewrote one as the other and the
+        // pair was learned as a "mishearing"; they are different words.
+        assert!(!is_likely_mishearing("時間", "實踐"));
+        assert!(!is_likely_mishearing("實踐", "時間"));
+        assert!(!is_likely_mishearing("事件", "實踐"));
+        // Same tone, same syllable, different character stays learnable.
+        assert!(is_likely_mishearing("十件", "實踐"));
+    }
+
+    #[test]
+    fn rejects_whole_sentences_as_learnable_terms() {
+        // A dictionary term is a word or short phrase; a sentence-sized pair is a rewrite.
+        assert!(is_likely_mishearing("當則", "當責"));
+        assert!(!is_likely_mishearing(
+            "我們強調當則的文化精神需要大家一起推動",
+            "我們強調當責的文化精神需要大家一起推動"
+        ));
     }
 }

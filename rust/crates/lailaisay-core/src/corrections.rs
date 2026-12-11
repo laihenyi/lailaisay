@@ -179,7 +179,12 @@ impl CorrectionStore {
                     rec.evidence_score = REPLACEMENT_PROMOTION_THRESHOLD;
                     rec.promotion_tier = PromotionTier::Replacement;
                 } else if rec.occurrence_count > 0 {
-                    rec.evidence_score = (rec.occurrence_count as f32) * 0.50;
+                    // Legacy pending records never met the old two-sighting rule. Keep them
+                    // below the Prompt threshold: at `count * 0.50` a single sighting landed
+                    // exactly on it and one promotion pass turned every old pair into a
+                    // dictionary entry.
+                    rec.evidence_score = ((rec.occurrence_count as f32) * 0.25)
+                        .min(PROMPT_PROMOTION_THRESHOLD - 0.01);
                 }
             }
         }
@@ -701,7 +706,24 @@ mod tests {
         let store = CorrectionStore::from_json_bytes(legacy).unwrap();
         assert_eq!(store.records[0].evidence_score, 1.0);
         assert_eq!(store.records[0].promotion_tier, PromotionTier::Replacement);
-        assert_eq!(store.records[1].evidence_score, 0.5);
+        assert_eq!(store.records[1].evidence_score, 0.25);
         assert_eq!(store.records[1].promotion_tier, PromotionTier::None);
+    }
+
+    #[test]
+    fn migrating_legacy_single_occurrence_records_never_fills_the_dictionary() {
+        // Pre-weighted-learning history: one sighting each, never promoted (the old rule
+        // needed two). Loading it must not make every pair a Prompt dictionary entry.
+        let legacy = r#"{
+            "records": [
+                {"original": "登塔", "corrected": "燈塔", "occurrenceCount": 1, "addedToDictionary": false, "lastUnix": 1700000001},
+                {"original": "強調當則", "corrected": "強調當責", "occurrenceCount": 1, "addedToDictionary": false, "lastUnix": 1700000002}
+            ]
+        }"#
+        .as_bytes();
+        let mut store = CorrectionStore::from_json_bytes(legacy).unwrap();
+        let mut dict = CustomWordDictionary::default();
+        assert_eq!(store.promote_ready_tiered(&mut dict).total(), 0);
+        assert!(dict.entries.is_empty(), "{:?}", dict.entries);
     }
 }

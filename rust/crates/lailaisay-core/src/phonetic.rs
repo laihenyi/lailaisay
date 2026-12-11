@@ -58,6 +58,30 @@ fn is_meaningful_homophone_only_swap(a: &[char], b: &[char]) -> bool {
     any_diff
 }
 
+/// Whether `window` (what the recognizer wrote) may stand in for `term`. Two
+/// characters with the same syllable but a different tone are different words
+/// (時間 shí jiān vs 實踐 shí jiàn), so no differing pair may share a syllable
+/// while disagreeing on tone. Pairs with different syllables are left to the
+/// caller's phonetic-distance rules. Characters without a pinyin reading, and
+/// curated heteronyms (whose readings are stored without tones), never block.
+pub(crate) fn tones_agree(window: &[char], term: &[char]) -> bool {
+    window.iter().zip(term).all(|(&w, &t)| {
+        if w == t || is_curated_heteronym(w) || is_curated_heteronym(t) {
+            return true;
+        }
+        match (w.to_pinyin(), t.to_pinyin()) {
+            (Some(wp), Some(tp)) => {
+                wp.plain() != tp.plain() || wp.with_tone_num_end() == tp.with_tone_num_end()
+            }
+            _ => true,
+        }
+    })
+}
+
+fn is_curated_heteronym(ch: char) -> bool {
+    ZH_TW_HETERONYMS.iter().any(|&(c, _)| c == ch)
+}
+
 /// Curated Taiwan-Mandarin heteronyms (破音字) with distinct tone-stripped readings.
 /// Ordered with common zh-TW spoken readings included even when `pinyin` defaults
 /// to a single Mainland reading.
@@ -391,7 +415,9 @@ impl PhoneticGlossary {
                 let keys = expand_pinyin_keys(window, false);
                 if let Some(term) = keys.iter().find_map(|k| self.terms_by_key.get(k)) {
                     let term_chars: Vec<char> = term.chars().collect();
-                    if is_meaningful_homophone_only_swap(window, &term_chars) {
+                    if is_meaningful_homophone_only_swap(window, &term_chars)
+                        || !tones_agree(window, &term_chars)
+                    {
                         continue;
                     }
                     if chars[i..i + len] != term_chars {
@@ -726,6 +752,7 @@ impl PhoneticMatcher {
                     if let Some(best) = Self::pick_best_candidate(&owned, app_bundle, allow_glossary)
                     {
                         let permitted = !is_meaningful_homophone_only_swap(window, &best.chars)
+                            && tones_agree(window, &best.chars)
                             && if is_high {
                                 best.origin.is_user_dictionary() && len >= 3
                             } else {
@@ -1153,6 +1180,38 @@ mod tests {
         assert_eq!(
             matcher.correct_with_context("團隊建立一致的型動方案", None, None),
             "團隊建立一致的行動方案"
+        );
+    }
+
+    #[test]
+    fn tone_different_common_word_is_not_rewritten_to_a_glossary_homophone() {
+        // 時間 (shí jiān) shares the tone-stripped key `shi jian` with 實踐 (shí jiàn),
+        // but it is a different, far more common word and must stay as spoken.
+        let glossary = PhoneticGlossary::new(["實踐"]);
+        let mut with_prompt = CustomWordDictionary::default();
+        with_prompt.add_entry(CustomWordEntry::prompt("實踐"));
+        for text in ["我沒有時間", "請問現在是什麼時間", "這段時間很忙"] {
+            assert_eq!(glossary.correct(text), text, "glossary: {text}");
+            for dict in [&CustomWordDictionary::default(), &with_prompt] {
+                let matcher = PhoneticMatcher::build(&glossary, dict);
+                assert_eq!(
+                    matcher.correct_with_context(text, None, None),
+                    text,
+                    "matcher: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn same_tone_homophone_of_a_term_is_still_rewritten() {
+        // 十件 and 實踐 are both shí jiàn: a genuine homophone slip stays correctable.
+        let glossary = PhoneticGlossary::new(["實踐"]);
+        assert_eq!(glossary.correct("請十件這個想法"), "請實踐這個想法");
+        let matcher = PhoneticMatcher::build(&glossary, &CustomWordDictionary::default());
+        assert_eq!(
+            matcher.correct_with_context("請十件這個想法", None, None),
+            "請實踐這個想法"
         );
     }
 }
