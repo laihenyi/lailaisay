@@ -179,6 +179,7 @@ end
 
 # --- T11-T13: assert_no_other_version_in_review! ---
 # deliver 的 app_version 會把「可編輯版本」直接改名；審核中的 1.4 因此曾被改成 1.4.1。
+module Spaceship; module ConnectAPI; module Platform; MAC_OS = "MAC_OS"; end; end; end unless defined?(Spaceship)
 FakeEdit = Struct.new(:version_string, :app_store_state)
 FakeApp = Struct.new(:edit) do
   def get_edit_app_store_version(**) = edit
