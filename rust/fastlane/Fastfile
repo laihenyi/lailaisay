@@ -83,17 +83,19 @@ rescue StandardError => e
   nil
 end
 
-# ASC 索引可能延遲，重試數次。回傳 true / false / nil（無法確認）
-def wait_for_asc_build(build_number, attempts: 6, interval: 20)
+# ASC 列出新 build 約需 1～10 分鐘（altool 上傳成功後才開始處理），build 尚未出現（false）或查詢暫時
+# 失敗（nil）都要重試。回傳 true / false / nil（最後一次仍無法確認）。
+def wait_for_asc_build(build_number, attempts: 12, interval: 20)
+  last = nil
   attempts.times do |i|
-    present = asc_build_present?(build_number)
-    return present unless present.nil?
-    return nil if i == attempts - 1
+    last = asc_build_present?(build_number)
+    return true if last
+    break if i == attempts - 1
 
     UI.message("ASC 尚未出現 build #{build_number}（#{i + 1}/#{attempts}），#{interval} 秒後重試…")
     sleep(interval)
   end
-  nil
+  last
 end
 
 def local_build_number
