@@ -14,7 +14,7 @@ open dist/lailaisay.app
 
 The bundle contains `Contents/MacOS/lailaisay-app`, the application icon and font license. The package script uses ad-hoc signing for local tests; this is not Developer ID signing or notarization. For an outside-App-Store build, see [Developer ID + notarization](#outside-app-store-developer-id--notarization).
 
-macOS packaging is Apple Silicon (arm64) only. Intel Mac / Rosetta / `x86_64-apple-darwin` is not a supported product path.
+macOS packaging builds the host architecture by default. `--universal` builds `aarch64-apple-darwin` and `x86_64-apple-darwin`, then `lipo`s the executable and every bundled dylib into one universal2 `lailaisay.app` (Apple Silicon + Intel); `--target x86_64-apple-darwin` makes an Intel-only bundle. The cargo build runs with `MACOSX_DEPLOYMENT_TARGET` set from `LSMinimumSystemVersion` (13.0) so the C++ dylibs do not inherit the build machine's OS version. **Intel status: builds, passes the unit tests and runs recognition under Rosetta (Apple GPU), but has not been run on real Intel hardware** (Intel GPU Metal and CPU speed are unmeasured). On Intel the onboarding recommends Qwen3-ASR 0.6B instead of Cohere Transcribe 2.0.
 
 `--layout-only` creates a non-runnable stub for packaging validation. `--skip-build` reuses an existing release binary. `TOK_APP_BIN` selects a specific prebuilt binary and `TOK_CARGO_TARGET` selects a target triple (Intel Mac triples are rejected). `--zip` creates `dist/lailaisay.app.zip`. `--developer-id` signs with `CODESIGN_IDENTITY` (Hardened Runtime + `macos/lailaisay.entitlements`) and does not notarize.
 

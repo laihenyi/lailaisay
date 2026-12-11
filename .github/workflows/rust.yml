@@ -74,14 +74,22 @@ jobs:
             exit 1
           fi
           chmod +x scripts/package-macos-app.sh scripts/notarize-macos.sh
-          ! ./scripts/package-macos-app.sh --help | grep -q -- '--intel'
+          ./scripts/package-macos-app.sh --help | grep -q -- '--universal'
           ./scripts/package-macos-app.sh --help | grep -q -- '--developer-id'
+          # Intel is a product target: the old --intel flag stays rejected (use --target/--universal),
+          # x86_64 and universal layouts are accepted, 32-bit Intel and --universal with --target are not.
           if ./scripts/package-macos-app.sh --intel; then
-            echo "Intel Mac packaging must be rejected" >&2
+            echo "--intel flag must stay rejected" >&2
             exit 1
           fi
-          if ./scripts/package-macos-app.sh --layout-only --target x86_64-apple-darwin; then
-            echo "x86_64-apple-darwin packaging must be rejected" >&2
+          ./scripts/package-macos-app.sh --layout-only --target x86_64-apple-darwin
+          ./scripts/package-macos-app.sh --layout-only --universal
+          if ./scripts/package-macos-app.sh --layout-only --target i686-apple-darwin; then
+            echo "i686-apple-darwin packaging must be rejected" >&2
+            exit 1
+          fi
+          if ./scripts/package-macos-app.sh --layout-only --universal --target x86_64-apple-darwin; then
+            echo "--universal with --target must be rejected" >&2
             exit 1
           fi
           ./scripts/notarize-macos.sh --help | grep -q -- 'notarytool'
@@ -110,7 +118,7 @@ jobs:
 
   macos:
     if: ${{ !inputs.windows_only }}
-    # Explicit Apple Silicon runner; Intel is not a supported product target.
+    # Apple Silicon runner. The universal step cross-compiles x86_64; Intel hardware is not available in CI.
     runs-on: macos-15
     timeout-minutes: 30
     defaults:
@@ -160,6 +168,30 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: lailaisay-macOS-arm64-${{ github.sha }}
+          path: rust/dist/lailaisay.app.zip
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Build and verify universal (Apple Silicon + Intel) app
+        run: |
+          ./scripts/package-macos-app.sh --universal --zip
+          app=dist/lailaisay.app
+          test "$(lipo -archs $app/Contents/MacOS/lailaisay-app | tr ' ' '\n' | sort | tr '\n' ' ')" = "arm64 x86_64 "
+          for f in $app/Contents/Frameworks/lib*.dylib; do
+            [ -L "$f" ] && continue
+            archs="$(lipo -archs "$f" | tr ' ' '\n' | sort | tr '\n' ' ')"
+            test "$archs" = "arm64 x86_64 " || { echo "$f is not universal: $archs" >&2; exit 1; }
+            # An x86_64 slice must not demand a newer macOS than Info.plist promises (13.0).
+            minos="$(vtool -arch x86_64 -show-build "$f" | awk '/minos/{print $2}')"
+            test "$(printf '%s\n13.0\n' "$minos" | sort -V | tail -1)" = "13.0" || { echo "$f minos $minos > 13.0" >&2; exit 1; }
+          done
+          codesign --verify --deep --strict --verbose=2 $app
+          dist/lailaisay.app/Contents/MacOS/lailaisay-app --once > "$RUNNER_TEMP/lailaisay-universal-smoke.txt"
+          grep -q '去台南。' "$RUNNER_TEMP/lailaisay-universal-smoke.txt"
+      - name: Upload macOS universal app
+        uses: actions/upload-artifact@v4
+        with:
+          name: lailaisay-macOS-universal-${{ github.sha }}
           path: rust/dist/lailaisay.app.zip
           if-no-files-found: error
           retention-days: 14

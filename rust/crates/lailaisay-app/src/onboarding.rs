@@ -127,7 +127,11 @@ pub fn needs_wizard(platform: Platform, probe: &Probe, trial_pending: bool) -> b
 }
 
 pub fn recommended_model_id() -> &'static str {
-    if lailaisay_stt::qwen_supported() {
+    if lailaisay_stt::qwen_supported() && cfg!(target_arch = "x86_64") {
+        // Intel Macs: the 2.4 GB Cohere model took ~5 s per short utterance on CPU alone in
+        // our Rosetta test, and older Intel GPUs are unmeasured. Default to the lighter Qwen.
+        "qwen3-asr-0.6b"
+    } else if lailaisay_stt::qwen_supported() {
         "cohere-transcribe-2.0"
     } else {
         "large-v3-turbo"
@@ -263,7 +267,10 @@ mod tests {
         assert!(crate::models::catalog_by_id(id).is_some());
         assert!(crate::models::visible_catalog().any(|e| e.id == id));
         assert!(crate::models::visible_catalog().any(|e| e.id == SMALL_MODEL_ID));
-        if lailaisay_stt::qwen_supported() {
+        if lailaisay_stt::qwen_supported() && cfg!(target_arch = "x86_64") {
+            // Intel Macs: lighter model; Cohere ran ~5 s per short utterance on CPU only.
+            assert_eq!(id, "qwen3-asr-0.6b");
+        } else if lailaisay_stt::qwen_supported() {
             assert_eq!(id, "cohere-transcribe-2.0");
         } else {
             assert_eq!(id, "large-v3-turbo");

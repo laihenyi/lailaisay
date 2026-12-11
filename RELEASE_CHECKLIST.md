@@ -14,7 +14,7 @@ The maintained branch is `main`. The repository has a new Rust-only root history
 
 - [ ] Confirm the current main CI run is green, including the renamed Windows installer smoke tests.
 - [ ] Install the Windows setup on the user's target machine after exiting the old app; confirm Chinese text, numbers, paste, GPU status and retained settings/models.
-- [ ] Build and test the final macOS Apple Silicon bundle, including permissions, hotkeys, paste and normal window focus.
+- [ ] Build and test the final macOS bundle (`--universal` for Apple Silicon + Intel; Intel needs a run on real hardware), including permissions, hotkeys, paste and normal window focus.
 - [ ] Choose distribution channel and release version. Store acceptance has not been established by these tests.
 - [ ] Configure and verify Windows signing. The Windows setup is unsigned.
 - [ ] macOS outside-App-Store distribution: package (`rust/scripts/package-macos-app.sh`), then Developer ID + notarize (`rust/scripts/notarize-macos.sh` with `CODESIGN_IDENTITY` / App Store Connect API key env or `NOTARYTOOL_PROFILE`). Verify `spctl --assess --type execute -vv dist/lailaisay.app` and `xcrun stapler validate dist/lailaisay.app`. Do not commit `.p8` keys or issuer secrets. Local packages without that step remain ad-hoc signed. See [rust/MAC_SMOKE.md](rust/MAC_SMOKE.md#outside-app-store-developer-id--notarization).

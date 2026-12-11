@@ -23,9 +23,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 BUNDLE_ID="com.yikai.lailaisay"
-INTEL_MAC_TARGET="x86_64-apple-darwin"
 
 LAYOUT_ONLY=0
+UNIVERSAL=0
 SKIP_BUILD=0
 ZIP=0
 DEVELOPER_ID=0
@@ -38,25 +38,37 @@ DEFAULT_IDENTITY="59AB8A1C4CFF401054F0D3CE0287208BB0032156"
 APPSTORE_APP_IDENTITY="${APPSTORE_APP_IDENTITY:-3rd Party Mac Developer Application: Henyi Lai (S6EDV86VSB)}"
 APPSTORE_INSTALLER_IDENTITY="${APPSTORE_INSTALLER_IDENTITY:-3rd Party Mac Developer Installer: Henyi Lai (S6EDV86VSB)}"
 
-reject_intel_mac_target() {
+# 32-bit Intel never had Metal or a 64-bit Rust target here; only x86_64 and arm64 are products.
+reject_unsupported_mac_target() {
   local triple="${1:-}"
-  if [[ "$triple" == "$INTEL_MAC_TARGET" || "$triple" == i686-apple-darwin ]]; then
-    echo "Intel Mac ($triple) is not a supported lailaisay.app product path." >&2
-    echo "Package on Apple Silicon (host or --target aarch64-apple-darwin)." >&2
+  if [[ "$triple" == i686-apple-darwin ]]; then
+    echo "32-bit Intel Mac ($triple) is not a supported lailaisay.app product path." >&2
+    echo "Use --target x86_64-apple-darwin, --target aarch64-apple-darwin or --universal." >&2
     exit 2
   fi
 }
 
+# Lowest macOS the app claims to run on (Info.plist LSMinimumSystemVersion). Exported to the
+# cargo build so the C++ shared libraries (ggml / transcribe.cpp) do not inherit the build
+# machine's OS version as their own minimum.
+min_macos_version() {
+  /usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" "$PLIST_SRC" 2>/dev/null \
+    || sed -n '/LSMinimumSystemVersion/{n;s/.*<string>\(.*\)<\/string>.*/\1/p;}' "$PLIST_SRC"
+}
+
 usage() {
   cat <<'EOF'
-Usage: package-macos-app.sh [--layout-only] [--skip-build] [--zip]
+Usage: package-macos-app.sh [--layout-only] [--skip-build] [--zip] [--universal]
                             [--target TRIPLE] [--developer-id | --app-store]
 
   --layout-only   Assemble lailaisay.app with a stub executable (Linux CI / plist check).
   --skip-build    Reuse an existing lailaisay-app (host or --target dir, or TOK_APP_BIN).
   --zip           Also write dist/lailaisay.app.zip (macOS ditto, else zip).
   --target TRIPLE cargo --target (one product: still dist/lailaisay.app).
-                  Intel Mac triples (x86_64-apple-darwin) are rejected.
+                  aarch64-apple-darwin or x86_64-apple-darwin (32-bit Intel is rejected).
+  --universal     Build aarch64 and x86_64, then lipo the executable and every bundled
+                  dylib into one universal2 lailaisay.app (Apple Silicon + Intel).
+                  With --skip-build, reuses both target/<triple>/release trees.
   --developer-id  Sign with CODESIGN_IDENTITY (Developer ID + Hardened Runtime
                   + macos/lailaisay.entitlements). Does not notarize and does
                   not contact notarytool. Follow with ./scripts/notarize-macos.sh.
@@ -67,7 +79,7 @@ Usage: package-macos-app.sh [--layout-only] [--skip-build] [--zip]
                   productbuild → dist/lailaisay.pkg signed with the
                   "3rd Party Mac Developer Installer" identity.
 
-macOS packaging is Apple Silicon only. Intel Mac / Rosetta is not supported.
+Default (no --target / --universal) builds the host architecture only.
 
 Environment:
   TOK_FEATURES        Cargo features (default: mic,whisper; with --app-store
@@ -85,8 +97,9 @@ while [[ $# -gt 0 ]]; do
     --layout-only) LAYOUT_ONLY=1 ;;
     --skip-build) SKIP_BUILD=1 ;;
     --zip) ZIP=1 ;;
+    --universal) UNIVERSAL=1 ;;
     --intel)
-      echo "--intel is no longer supported (Intel Mac packaging was removed)." >&2
+      echo "--intel is not an option: use --target x86_64-apple-darwin or --universal." >&2
       usage >&2
       exit 2
       ;;
@@ -106,7 +119,11 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
-reject_intel_mac_target "$CARGO_TARGET"
+reject_unsupported_mac_target "$CARGO_TARGET"
+if [[ "$UNIVERSAL" -eq 1 && -n "$CARGO_TARGET" ]]; then
+  echo "--universal builds both architectures; do not combine it with --target." >&2
+  exit 2
+fi
 
 if [[ "$DEVELOPER_ID" -eq 1 && "$APP_STORE" -eq 1 ]]; then
   echo "--developer-id and --app-store are different products; pick one." >&2
@@ -258,72 +275,144 @@ STUB
   chmod +x "$BIN"
   echo "Laid out $APP (stub executable; Linux CI / plist check)."
 else
-  RELEASE_DIR="$ROOT/target/release"
-  if [[ -n "$CARGO_TARGET" ]]; then
-    RELEASE_DIR="$ROOT/target/$CARGO_TARGET/release"
-  fi
-  if [[ -n "${TOK_APP_BIN:-}" ]]; then
-    BIN="$TOK_APP_BIN"
-  elif [[ "$SKIP_BUILD" -eq 1 && -x "$RELEASE_DIR/lailaisay-app" ]]; then
-    BIN="$RELEASE_DIR/lailaisay-app"
-  else
-    if [[ "$(uname -s)" != "Darwin" ]]; then
-      echo "Full lailaisay.app needs macOS (whisper.cpp + mic). On Linux use --layout-only." >&2
-      echo "  $0 --layout-only" >&2
-      exit 1
-    fi
-    BUILD=(cargo build --release -p lailaisay-app --features "$FEATURES")
-    if [[ -n "$CARGO_TARGET" ]]; then
-      if command -v rustup >/dev/null 2>&1; then
-        rustup target add "$CARGO_TARGET"
-      fi
-      BUILD+=(--target "$CARGO_TARGET")
-    fi
-    echo "${BUILD[*]}"
-    "${BUILD[@]}"
-    BIN="$RELEASE_DIR/lailaisay-app"
-  fi
-  if [[ ! -x "$BIN" ]]; then
-    echo "lailaisay-app binary not executable: $BIN" >&2
+  MIN_MACOS="$(min_macos_version)"
+  if [[ -z "$MIN_MACOS" ]]; then
+    echo "could not read LSMinimumSystemVersion from $PLIST_SRC" >&2
     exit 1
   fi
-  cp "$BIN" "$MACOS/lailaisay-app"
-  chmod +x "$MACOS/lailaisay-app"
+  export MACOSX_DEPLOYMENT_TARGET="$MIN_MACOS"
+  USE_QWEN=0
+  if [[ ",$FEATURES," == *",qwen,"* && -z "${TOK_APP_BIN:-}" ]]; then USE_QWEN=1; fi
+
+  # Directory holding the transcribe.cpp / ggml dylibs for a binary built into $2.
+  find_qwen_lib() {
+    local bin="$1" release_dir="$2" rp d first_dylib
+    while read -r rp; do
+      if [[ -n "$rp" && -d "$rp" ]] && ls "$rp"/libtranscribe*.dylib >/dev/null 2>&1; then
+        echo "$rp"; return 0
+      fi
+    done < <(otool -l "$bin" | awk '/LC_RPATH/{f=1} f&&/path /{print $2; f=0}' | grep -v '^@' || true)
+    for d in $(ls -td "$release_dir"/build/transcribe-cpp-sys-*/out/lib* "$release_dir"/build/transcribe-cpp-sys/*/out/lib* 2>/dev/null || true); do
+      if ls "$d"/libtranscribe*.dylib >/dev/null 2>&1; then echo "$d"; return 0; fi
+    done
+    first_dylib="$(find "$release_dir" -path '*transcribe-cpp-sys*' -name 'libtranscribe*.dylib' 2>/dev/null | head -n 1 || true)"
+    if [[ -n "$first_dylib" ]]; then dirname "$first_dylib"; return 0; fi
+    return 1
+  }
+
+  # Drop build-tree rpaths; the bundle resolves via @executable_path/../Frameworks.
+  strip_build_rpaths() {
+    local bin="$1" rp
+    while read -r rp; do
+      [[ -n "$rp" ]] && install_name_tool -delete_rpath "$rp" "$bin"
+    done < <(otool -l "$bin" | awk '/LC_RPATH/{f=1} f&&/path /{print $2; f=0}' | grep -v '^@' || true)
+  }
+
+  build_target() {
+    local triple="$1"
+    local cmd=(cargo build --release -p lailaisay-app --features "$FEATURES")
+    if [[ -n "$triple" ]]; then
+      if command -v rustup >/dev/null 2>&1; then rustup target add "$triple"; fi
+      cmd+=(--target "$triple")
+    fi
+    echo "MACOSX_DEPLOYMENT_TARGET=$MIN_MACOS ${cmd[*]}"
+    "${cmd[@]}"
+  }
+
+  FW="$APP/Contents/Frameworks"
+  if [[ "$UNIVERSAL" -eq 1 ]]; then
+    if [[ "$(uname -s)" != "Darwin" ]]; then
+      echo "--universal needs macOS (lipo, cargo cross-targets)." >&2
+      exit 1
+    fi
+    if [[ -n "${TOK_APP_BIN:-}" ]]; then
+      echo "--universal cannot be combined with TOK_APP_BIN (it needs both architectures)." >&2
+      exit 1
+    fi
+    ARM_T="aarch64-apple-darwin"
+    X86_T="x86_64-apple-darwin"
+    if [[ "$SKIP_BUILD" -eq 0 ]]; then
+      build_target "$ARM_T"
+      build_target "$X86_T"
+    fi
+    STAGE="$(mktemp -d)"
+    trap 'rm -rf "$STAGE"' EXIT
+    for t in "$ARM_T" "$X86_T"; do
+      rel="$ROOT/target/$t/release"
+      if [[ ! -x "$rel/lailaisay-app" ]]; then
+        echo "missing $rel/lailaisay-app (run without --skip-build)" >&2
+        exit 1
+      fi
+      mkdir -p "$STAGE/$t/Frameworks"
+      cp "$rel/lailaisay-app" "$STAGE/$t/lailaisay-app"
+      if [[ "$USE_QWEN" -eq 1 ]]; then
+        lib="$(find_qwen_lib "$rel/lailaisay-app" "$rel")" || { echo "no transcribe.cpp dylibs under $rel/build" >&2; exit 1; }
+        cp -a "$lib"/lib*.dylib "$STAGE/$t/Frameworks"/
+        strip_build_rpaths "$STAGE/$t/lailaisay-app"
+      fi
+    done
+    lipo -create "$STAGE/$ARM_T/lailaisay-app" "$STAGE/$X86_T/lailaisay-app" -output "$MACOS/lailaisay-app"
+    chmod +x "$MACOS/lailaisay-app"
+    if [[ "$USE_QWEN" -eq 1 ]]; then
+      mkdir -p "$FW"
+      # Both architectures must ship the same library set, or one of them cannot load.
+      if ! diff <(cd "$STAGE/$ARM_T/Frameworks" && ls) <(cd "$STAGE/$X86_T/Frameworks" && ls) >/dev/null; then
+        echo "arm64 and x86_64 builds produced different dylib sets:" >&2
+        diff <(cd "$STAGE/$ARM_T/Frameworks" && ls) <(cd "$STAGE/$X86_T/Frameworks" && ls) >&2 || true
+        exit 1
+      fi
+      for f in "$STAGE/$ARM_T/Frameworks"/lib*.dylib; do
+        name="$(basename "$f")"
+        if [[ -L "$f" ]]; then
+          cp -a "$f" "$FW/$name"   # keep the version symlinks
+        else
+          lipo -create "$f" "$STAGE/$X86_T/Frameworks/$name" -output "$FW/$name"
+        fi
+      done
+      echo "Embedded universal transcribe.cpp libraries → $FW"
+    fi
+    BIN="$MACOS/lailaisay-app"
+    echo "universal build: $ARM_T + $X86_T (min macOS $MIN_MACOS)"
+  else
+    RELEASE_DIR="$ROOT/target/release"
+    if [[ -n "$CARGO_TARGET" ]]; then
+      RELEASE_DIR="$ROOT/target/$CARGO_TARGET/release"
+    fi
+    if [[ -n "${TOK_APP_BIN:-}" ]]; then
+      BIN="$TOK_APP_BIN"
+    elif [[ "$SKIP_BUILD" -eq 1 && -x "$RELEASE_DIR/lailaisay-app" ]]; then
+      BIN="$RELEASE_DIR/lailaisay-app"
+    else
+      if [[ "$(uname -s)" != "Darwin" ]]; then
+        echo "Full lailaisay.app needs macOS (whisper.cpp + mic). On Linux use --layout-only." >&2
+        echo "  $0 --layout-only" >&2
+        exit 1
+      fi
+      build_target "$CARGO_TARGET"
+      BIN="$RELEASE_DIR/lailaisay-app"
+    fi
+    if [[ ! -x "$BIN" ]]; then
+      echo "lailaisay-app binary not executable: $BIN" >&2
+      exit 1
+    fi
+    cp "$BIN" "$MACOS/lailaisay-app"
+    chmod +x "$MACOS/lailaisay-app"
+    if [[ "$USE_QWEN" -eq 1 ]]; then
+      # transcribe.cpp is linked as shared libraries (a static copy would collide with
+      # whisper.cpp's ggml). Ship the newest build's dylibs next to the binary.
+      QWEN_LIB="$(find_qwen_lib "$MACOS/lailaisay-app" "$RELEASE_DIR")" || {
+        echo "qwen feature is on but no transcribe.cpp dylibs were found under $RELEASE_DIR/build" >&2
+        exit 1
+      }
+      mkdir -p "$FW"
+      cp -a "$QWEN_LIB"/lib*.dylib "$FW"/
+      echo "Embedded transcribe.cpp libraries from $QWEN_LIB → $FW"
+      strip_build_rpaths "$MACOS/lailaisay-app"
+    fi
+  fi
   echo "Embedded $(basename "$BIN") → $MACOS/lailaisay-app"
   if command -v file >/dev/null 2>&1; then
     file "$MACOS/lailaisay-app" || true
-  fi
-  if [[ ",$FEATURES," == *",qwen,"* && -z "${TOK_APP_BIN:-}" ]]; then
-    # transcribe.cpp is linked as shared libraries (a static copy would collide with
-    # whisper.cpp's ggml). Ship the newest build's dylibs next to the binary.
-    QWEN_LIB=""
-    while read -r rp; do
-      if [[ -n "$rp" && -d "$rp" ]] && ls "$rp"/libtranscribe*.dylib >/dev/null 2>&1; then
-        QWEN_LIB="$rp"
-        break
-      fi
-    done < <(otool -l "$MACOS/lailaisay-app" | awk '/LC_RPATH/{f=1} f&&/path /{print $2; f=0}' | grep -v '^@' || true)
-    if [[ -z "$QWEN_LIB" ]]; then
-      for d in $(ls -td "$RELEASE_DIR"/build/transcribe-cpp-sys-*/out/lib* "$RELEASE_DIR"/build/transcribe-cpp-sys/*/out/lib* 2>/dev/null || true); do
-        if ls "$d"/libtranscribe*.dylib >/dev/null 2>&1; then QWEN_LIB="$d"; break; fi
-      done
-    fi
-    if [[ -z "$QWEN_LIB" ]]; then
-      first_dylib="$(find "$ROOT/target" -path '*transcribe-cpp-sys*' -name 'libtranscribe*.dylib' 2>/dev/null | head -n 1 || true)"
-      if [[ -n "$first_dylib" ]]; then QWEN_LIB="$(dirname "$first_dylib")"; fi
-    fi
-    if [[ -z "$QWEN_LIB" ]]; then
-      echo "qwen feature is on but no transcribe.cpp dylibs were found under $RELEASE_DIR/build" >&2
-      exit 1
-    fi
-    FW="$APP/Contents/Frameworks"
-    mkdir -p "$FW"
-    cp -a "$QWEN_LIB"/lib*.dylib "$FW"/
-    echo "Embedded transcribe.cpp libraries from $QWEN_LIB → $FW"
-    # Drop the build-tree rpath; the bundle resolves via @executable_path/../Frameworks.
-    while read -r rp; do
-      [[ -n "$rp" ]] && install_name_tool -delete_rpath "$rp" "$MACOS/lailaisay-app"
-    done < <(otool -l "$MACOS/lailaisay-app" | awk '/LC_RPATH/{f=1} f&&/path /{print $2; f=0}' | grep -v '^@' || true)
   fi
   if [[ -n "$CARGO_TARGET" ]]; then
     echo "cargo target: $CARGO_TARGET"
@@ -386,7 +475,9 @@ fi
 echo
 echo "lailaisay.app: $APP"
 echo "Bundle id: $BUNDLE_ID"
-if [[ -n "$CARGO_TARGET" ]]; then
+if [[ "$UNIVERSAL" -eq 1 ]]; then
+  echo "Arch: universal (arm64 + x86_64)"
+elif [[ -n "$CARGO_TARGET" ]]; then
   echo "Arch / cargo target: $CARGO_TARGET"
 else
   echo "Arch: host ($(uname -m))"

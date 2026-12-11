@@ -40,7 +40,7 @@ Press-and-hold a hotkey to transcribe your voice locally and paste the result wh
 
 `rust/rust-toolchain.toml` 鎖定 Rust stable（1.85+）。
 
-### macOS（Apple Silicon）
+### macOS（Apple Silicon／Intel）
 
 ```bash
 cd rust
