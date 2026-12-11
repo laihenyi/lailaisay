@@ -177,5 +177,34 @@ else
   pass("T10 Fastfile 已改為自動發布（無 automatic_release: false）")
 end
 
+# --- T11-T13: assert_no_other_version_in_review! ---
+# deliver 的 app_version 會把「可編輯版本」直接改名；審核中的 1.4 因此曾被改成 1.4.1。
+FakeEdit = Struct.new(:version_string, :app_store_state)
+FakeApp = Struct.new(:edit) do
+  def get_edit_app_store_version(**) = edit
+end
+
+begin
+  assert_no_other_version_in_review!("1.4.1", FakeApp.new(FakeEdit.new("1.4", "WAITING_FOR_REVIEW")))
+  fail("T11 審核中的其他版本未攔截")
+rescue UserError => e
+  e.message.include?("1.4") && e.message.include?("審核") ? pass("T11 另一個版本在審核中時中止（避免被改名）") : fail("T11 錯誤訊息", [e.message])
+end
+
+begin
+  assert_no_other_version_in_review!("1.4", FakeApp.new(FakeEdit.new("1.4", "WAITING_FOR_REVIEW")))
+  pass("T12 同一版本在審核中時放行（重傳同版 metadata）")
+rescue UserError => e
+  fail("T12 同版本被誤擋", [e.message])
+end
+
+begin
+  assert_no_other_version_in_review!("1.4.1", FakeApp.new(FakeEdit.new("1.4", "PREPARE_FOR_SUBMISSION")))
+  assert_no_other_version_in_review!("1.4.1", FakeApp.new(nil))
+  pass("T13 未送審的草稿版本或沒有可編輯版本時放行")
+rescue UserError => e
+  fail("T13 草稿版本被誤擋", [e.message])
+end
+
 puts "\n#{$checks - $failures}/#{$checks} passed"
 exit($failures.zero? ? 0 : 1)

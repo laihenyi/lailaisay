@@ -213,6 +213,21 @@ def asc_edit_version!(version, app = asc_app!)
   edit
 end
 
+# deliver 的 app_version 會把「可編輯版本」改名成要上傳的版本。若 ASC 上有另一個版本正在審核
+# （WAITING_FOR_REVIEW／IN_REVIEW），上傳新版 metadata 會把審核中的版本改名並覆蓋說明
+# （曾把審核中的 1.4 改成 1.4.1）。審核期間不得為不同版本上傳 metadata。
+IN_REVIEW_STATES = %w[WAITING_FOR_REVIEW IN_REVIEW PENDING_DEVELOPER_RELEASE].freeze
+
+def assert_no_other_version_in_review!(version, app = asc_app!)
+  edit = app.get_edit_app_store_version(platform: Spaceship::ConnectAPI::Platform::MAC_OS)
+  return unless edit
+  return unless IN_REVIEW_STATES.include?(edit.app_store_state.to_s)
+  return if edit.version_string == version.to_s
+
+  UI.user_error!("ASC 上 #{edit.version_string} 正在審核（#{edit.app_store_state}），現在上傳 #{version} 的 metadata 會把它改名並覆蓋說明。\n" \
+                 "請等 #{edit.version_string} 審核結束，或先到 App Store Connect 撤回送審，再重跑。")
+end
+
 # 設定版本的發布方式（AFTER_APPROVAL＝過審後自動發布），並以 ASC 回應核對；沒生效就中止。
 # submit_review 帶 skip_metadata 時 deliver 不會寫入 releaseType，因此必須明確更新並驗證。
 def ensure_release_type!(edit, type)
@@ -346,6 +361,7 @@ platform :mac do
 
   desc "僅上傳 metadata（先檢查各語系欄位與審核說明字數上限）"
   lane :update_metadata do
+    assert_no_other_version_in_review!(marketing_version)
     verify_metadata_lengths!
     upload_to_app_store(
       api_key: api_key,
@@ -380,6 +396,7 @@ platform :mac do
 
   desc "Upload dist/lailaisay.pkg plus fastlane/metadata to App Store Connect (no review submission)"
   lane :release do
+    assert_no_other_version_in_review!(marketing_version)
     verify_metadata_lengths!
     check_version
     UI.user_error!("Missing #{PKG_PATH}") unless File.exist?(PKG_PATH)
