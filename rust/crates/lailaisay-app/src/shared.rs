@@ -1,7 +1,7 @@
 //! Live settings + a **resident** STT backend (load on start / model change only).
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
@@ -49,7 +49,7 @@ pub struct SharedState {
     stt: Option<Arc<dyn Transcriber>>,
     stt_path: Option<PathBuf>,
     pub stt_note: String,
-    /// Why the selected Qwen3-ASR model could not start (Whisper is used instead).
+    /// Why the selected GGUF model could not start (Whisper is used instead).
     pub stt_warning: String,
     stt_load_count: u32,
     pub last_stt: String,
@@ -191,6 +191,19 @@ impl SharedState {
         self.stt_path.as_ref()
     }
 
+    /// A failed load also caches the requested path. Repairing that file must
+    /// invalidate the placeholder or Whisper fallback even if the path is unchanged.
+    pub(crate) fn needs_reload_after_download(&self, path: &Path) -> bool {
+        self.settings
+            .selected_whisper_model
+            .as_deref()
+            .map(Path::new)
+            == Some(path)
+            && (!self.model_ready()
+                || !self.stt_warning.is_empty()
+                || self.stt_path.as_deref() != Some(path))
+    }
+
     /// Load whisper.cpp (or dummy) once. No-ops when the resolved path is unchanged.
     pub fn ensure_stt(&mut self) {
         let want = resolve_whisper_model(&self.settings);
@@ -219,14 +232,17 @@ impl SharedState {
                     (Arc::from(boxed), format!("resident: {}", path.display()))
                 }
                 Err(e) => {
-                    // A transcribe.cpp GGUF file (Qwen3-ASR / Breeze-ASR-25) that cannot
-                    // start must not silence dictation: use a Whisper model instead.
+                    // Keep dictation working if a transcribe.cpp model fails to load.
                     let fallback = lailaisay_stt::is_transcribe_cpp_model(path)
                         .then(crate::models::whisper_fallback_model)
                         .flatten()
                         .and_then(|fb| open_stt(Some(&fb)).ok().map(|b| (b, fb)));
                     if let Some((boxed, fb)) = fallback {
-                        let label = if lailaisay_stt::is_breeze_asr_gguf_model(path) {
+                        let label = if lailaisay_core::paths::is_cohere_nano_q8(path) {
+                            "Cohere Transcribe Nano Q8"
+                        } else if lailaisay_stt::is_cohere_transcribe_gguf_model(path) {
+                            "Cohere Transcribe"
+                        } else if lailaisay_stt::is_breeze_asr_gguf_model(path) {
                             "Breeze-ASR-25"
                         } else {
                             "Qwen3-ASR"
@@ -761,6 +777,27 @@ mod tests {
         assert_eq!(st.cached_model_path(), Some(&b));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nano_repair_reloads_only_the_selected_unavailable_model() {
+        let mut state = SharedState::from_context(empty_ctx());
+        let nano = Path::new(crate::models::COHERE_NANO_Q8.filename);
+        let full = Path::new(crate::models::COHERE_Q8.filename);
+        state.settings.selected_whisper_model = Some(nano.to_string_lossy().into_owned());
+        state.stt = Some(dummy_backend());
+        state.stt_note = "dummy (failed to load)".into();
+        state.stt_path = Some(nano.into());
+        assert!(state.needs_reload_after_download(nano));
+        assert!(!state.needs_reload_after_download(full));
+        state.stt_note = "resident: ggml-tiny.bin".into();
+        state.stt_warning = "已改用 Whisper".into();
+        assert!(state.needs_reload_after_download(nano));
+        state.stt_warning.clear();
+        state.stt_path = Some(full.into());
+        assert!(state.needs_reload_after_download(nano));
+        state.stt_path = Some(nano.into());
+        assert!(!state.needs_reload_after_download(nano));
     }
 
     #[test]

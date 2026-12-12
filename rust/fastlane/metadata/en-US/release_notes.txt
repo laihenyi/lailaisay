@@ -1,8 +1,8 @@
-1.4.1 adds support for Intel Macs (universal app) and keeps the 1.4 improvements:
+Version 1.5.0 adds optional Speed mode for Apple silicon and Intel Macs.
 
-• Runs on both Apple Silicon and Intel Macs. The recommended model is Cohere Transcribe 2.0 (more accurate); if it feels slow you can switch to the lighter Qwen3-ASR 0.6B in Settings.
-• The recommended default is now Cohere Transcribe 2.0 (Apple Silicon, about 2.4 GB, downloaded from Hugging Face on first use). In our recordings of real speech it makes fewer character errors than the previous default, and it still runs entirely on your Mac. Qwen3-ASR and Breeze-ASR-25 remain available in Settings.
-• Fixed same-sound, different-tone rewrites: for example, 時間 is no longer replaced by 實踐 from your custom dictionary.
-• Fixed automatic learning that stored whole sentences in the dictionary: upgrading old learning history no longer floods the dictionary, and learned entries are limited to words or short phrases (up to 12 characters).
+• Speed mode uses Cohere Transcribe 2.0 Nano Q8 (about 528 MB). You typically get text faster, but you may see more mistakes. Accuracy mode with the full Q8 model (about 2.4 GB) remains the recommended default.
+• To switch, choose 開啟設定 (Settings) from the menu bar and open 語音模型 (Speech models). Select 極速模式 (Speed) or 準確模式 (Accuracy). Download the model if prompted, then click 儲存設定 (Save settings).
+• If you pick a different model under 使用模型 while a download is in progress, the app keeps your latest selection when the download finishes.
+• The app checks Nano Q8 downloads for corruption. If your selected model is damaged, the app tries to load it again after you download a fresh copy.
 
-No new permissions and no third-party AI connections in this update. Speech recognition and dictionary learning run entirely on your Mac; the only network connection remains downloading speech model files from Hugging Face.
+Dictation in the Mac App Store edition still requires only microphone access. Release the shortcut to copy the transcript to the clipboard, then press ⌘V to paste.

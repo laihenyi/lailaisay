@@ -2,7 +2,7 @@
 # Developer ID sign (Hardened Runtime) + notarize + staple an existing lailaisay.app.
 #
 # On the maintainer Mac, after packaging:
-#   ./scripts/package-macos-app.sh
+#   ./scripts/package-macos-app.sh --developer-id
 #   ./scripts/notarize-macos.sh
 #   ./scripts/notarize-macos.sh dist/lailaisay.app
 #
@@ -19,7 +19,11 @@ cd "$ROOT"
 DEFAULT_IDENTITY="59AB8A1C4CFF401054F0D3CE0287208BB0032156"
 TEAM_ID="S6EDV86VSB"
 ENTITLEMENTS="$ROOT/macos/lailaisay.entitlements"
-DIST="$ROOT/dist"
+DIST="${LAILAISAY_DIST_DIR:-$ROOT/dist}"
+if [[ "$DIST" != /* || "$DIST" == / ]]; then
+  echo "LAILAISAY_DIST_DIR must be an absolute output directory." >&2
+  exit 2
+fi
 DEFAULT_APP="$DIST/lailaisay.app"
 NOTARIZED_ZIP="$DIST/lailaisay-notarized.zip"
 
@@ -30,11 +34,12 @@ usage() {
   cat <<EOF
 Usage: notarize-macos.sh [--no-zip-out] [path-to-lailaisay.app]
 
-  Deep-sign an existing lailaisay.app with Developer ID Application, submit
+  Start with a --developer-id package. Sign it with Developer ID Application, submit
   it to Apple notarization, staple the ticket, and optionally write
   dist/lailaisay-notarized.zip.
 
   Default app: dist/lailaisay.app
+  LAILAISAY_DIST_DIR overrides dist for both the default app and output zip (absolute path).
   --no-zip-out   Staple the .app only (skip dist/lailaisay-notarized.zip).
 
 Signing (overridable):
@@ -104,15 +109,18 @@ if [[ ! -d "$APP" || ! -f "$APP/Contents/Info.plist" ]]; then
   fail "expected an existing lailaisay.app at:
   $APP
   Build one first (no network required):
-  ./scripts/package-macos-app.sh"
+  ./scripts/package-macos-app.sh --developer-id"
 fi
 
 if [[ ! -x "$APP/Contents/MacOS/lailaisay-app" ]]; then
   fail "missing executable: $APP/Contents/MacOS/lailaisay-app"
 fi
 
-if ! grep -q 'com.yikai.lailaisay' "$APP/Contents/Info.plist"; then
-  fail "Info.plist must keep bundle id com.yikai.lailaisay (do not resign a different id)"
+if [[ "$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$APP/Contents/Info.plist")" != "com.yikai.lailaisay" ]]; then
+  fail "Expected release bundle id com.yikai.lailaisay. Build with package-macos-app.sh --developer-id."
+fi
+if [[ -e "$APP/Contents/embedded.provisionprofile" ]]; then
+  fail "This app contains a provisioning profile. Build a separate --developer-id package for notarization."
 fi
 
 if [[ ! -f "$ENTITLEMENTS" ]]; then
@@ -211,7 +219,7 @@ trap cleanup EXIT
 
 SUBMIT_ZIP="$SUBMIT_DIR/lailaisay.app.zip"
 echo "== zip for notarytool (ditto --keepParent) =="
-ditto -c -k --keepParent "$APP" "$SUBMIT_ZIP"
+ditto -c -k --keepParent --norsrc --noextattr --noqtn "$APP" "$SUBMIT_ZIP"
 echo "Wrote $SUBMIT_ZIP"
 
 echo "== xcrun notarytool submit --wait =="

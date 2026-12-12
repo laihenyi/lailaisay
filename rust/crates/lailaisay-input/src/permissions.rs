@@ -8,8 +8,8 @@ pub const ACCESSIBILITY_HELP: &str = "\
 lailaisay needs Accessibility (and on some macOS versions, Input Monitoring) \
 to see a global press-and-hold hotkey.
 
-System Settings → Privacy & Security → Accessibility → enable **lailaisay.app** \
-(bundle id com.yikai.lailaisay) when you launched the packaged app. \
+System Settings → Privacy & Security → Accessibility → enable the running \
+copy of lailaisay shown in its permissions pane. \
 If you still `cargo run`, enable the terminal (Terminal / iTerm / Cursor) \
 and lailaisay-app if it appears.
 

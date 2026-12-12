@@ -5,12 +5,11 @@ param(
     [string]$Version = '',
     [string]$IsccPath = '',
     [string]$VcRedistDir = '',
-    [string]$OutDir = ''
+    [string]$OutDir = '',
+    [switch]$VersionOnly
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-if (-not $PayloadDir) { $PayloadDir = Join-Path $root 'dist/windows/lailaisay' }
-$PayloadDir = (Resolve-Path $PayloadDir).Path
 if (-not $Version) {
     $manifest = Get-Content (Join-Path $root 'Cargo.toml') -Raw
     $match = [regex]::Match($manifest, '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"')
@@ -22,6 +21,10 @@ if ($Version -notmatch '^\d+\.\d+\.\d+\.\d+$' -or
     @($Version.Split('.') | Where-Object { [int64]$_ -gt 65535 }).Count -gt 0) {
     throw 'Installer version must contain four integers in 0..65535'
 }
+# The portable packager uses this same version before any installer tools or payload are needed.
+if ($VersionOnly) { return $Version }
+if (-not $PayloadDir) { $PayloadDir = Join-Path $root 'dist/windows/lailaisay' }
+$PayloadDir = (Resolve-Path $PayloadDir).Path
 foreach ($file in @('lailaisay-app.exe', 'lailaisay-whisper-cpu.exe', 'lailaisay-whisper-avx2.exe', 'lailaisay-whisper-vulkan.exe', 'lailaisay-diagnostics.cmd', 'FONT-LICENSE.txt', 'LICENSE')) {
     if (-not (Test-Path (Join-Path $PayloadDir $file))) { throw "Incomplete payload: $file" }
 }

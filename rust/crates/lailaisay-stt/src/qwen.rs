@@ -1,4 +1,4 @@
-//! Qwen3-ASR and Breeze-ASR-25 GGUF models through transcribe.cpp (ggml, Metal on Apple Silicon).
+//! Qwen3-ASR, Breeze-ASR-25 and Cohere Transcribe GGUF models through transcribe.cpp.
 //!
 //! Compiled with the `qwen` feature on macOS. transcribe.cpp is linked as a
 //! shared library so its ggml does not collide with whisper.cpp's copy.
@@ -29,12 +29,15 @@ enum ModelFamily {
     Qwen3Asr,
     Breeze,
     Cohere,
+    CohereNano,
 }
 
 impl ModelFamily {
     fn of(path: &Path) -> Self {
         if crate::is_breeze_asr_gguf_model(path) {
             Self::Breeze
+        } else if lailaisay_core::paths::is_cohere_nano_q8(path) {
+            Self::CohereNano
         } else if crate::is_cohere_transcribe_gguf_model(path) {
             Self::Cohere
         } else {
@@ -47,6 +50,7 @@ impl ModelFamily {
             Self::Qwen3Asr => "qwen3-asr",
             Self::Breeze => "breeze-asr-25",
             Self::Cohere => "cohere-transcribe",
+            Self::CohereNano => "cohere-transcribe-nano",
         }
     }
 
@@ -55,6 +59,7 @@ impl ModelFamily {
             Self::Qwen3Asr => "Qwen3-ASR",
             Self::Breeze => "Breeze-ASR-25",
             Self::Cohere => "Cohere Transcribe",
+            Self::CohereNano => "Cohere Transcribe 2.0 Nano Q8",
         }
     }
 }

@@ -127,14 +127,22 @@ pub fn needs_wizard(platform: Platform, probe: &Probe, trial_pending: bool) -> b
 }
 
 pub fn recommended_model_id() -> &'static str {
-    if lailaisay_stt::qwen_supported() {
-        // Same default on Apple Silicon and Intel. Intel speed is unmeasured on real hardware
-        // (Rosetta CPU-only: ~5 s per short utterance); the lighter Qwen3-ASR 0.6B stays in the
-        // catalog as the fallback.
-        "cohere-transcribe-2.0"
+    if lailaisay_stt::transcribe_cpp_supported() {
+        crate::models::COHERE_Q8.id
     } else {
         "large-v3-turbo"
     }
+}
+
+/// Keep the full model first and offer Nano only on builds that can load it.
+pub fn model_choices() -> impl Iterator<Item = &'static crate::models::CatalogEntry> {
+    [
+        recommended_model_id(),
+        crate::models::COHERE_NANO_Q8.id,
+        SMALL_MODEL_ID,
+    ]
+    .into_iter()
+    .filter_map(|id| crate::models::visible_catalog().find(|entry| entry.id == id))
 }
 
 /// The resident-STT note when a model file failed to load (`shared::load_stt`).
@@ -271,6 +279,24 @@ mod tests {
         } else {
             assert_eq!(id, "large-v3-turbo");
         }
+    }
+
+    #[test]
+    fn nano_is_optional_and_never_replaces_the_recommendation_or_small() {
+        let ids: Vec<_> = model_choices().map(|entry| entry.id).collect();
+        if lailaisay_stt::transcribe_cpp_supported() {
+            assert_eq!(
+                ids,
+                [
+                    "cohere-transcribe-2.0",
+                    "cohere-transcribe-2.0-nano",
+                    "small"
+                ]
+            );
+        } else {
+            assert_eq!(ids, ["large-v3-turbo", "small"]);
+        }
+        assert_eq!(ids[0], recommended_model_id());
     }
 
     #[test]

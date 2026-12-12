@@ -101,19 +101,24 @@ impl SettingsForm {
             "選擇語音模型",
             "語音在本機辨識，模型需要先下載一次，之後不用網路。",
         );
-        for id in [onboarding::recommended_model_id(), onboarding::SMALL_MODEL_ID] {
-            let Some(entry) = catalog_by_id(id) else {
-                continue;
-            };
-            if ui
-                .selectable_label(self.selected_catalog_id == entry.id, catalog_row_label(entry))
-                .clicked()
-            {
-                self.selected_catalog_id = entry.id.to_string();
+        ui.add_enabled_ui(!self.downloading, |ui| {
+            for entry in onboarding::model_choices() {
+                if ui
+                    .selectable_label(
+                        self.selected_catalog_id == entry.id,
+                        catalog_row_label(entry),
+                    )
+                    .clicked()
+                {
+                    self.selected_catalog_id = entry.id.to_string();
+                }
             }
+        });
+        if self.selected_catalog_id == COHERE_NANO_Q8.id {
+            note(ui, NANO_MODE_NOTE);
         }
         ui.add_space(8.0);
-        let can_download = !self.downloading && catalog_by_id(&self.selected_catalog_id).is_some();
+        let can_download = !self.downloading && self.catalog_entry().is_some();
         let label = if self.downloading { "下載中…" } else { "下載並使用" };
         if primary_button(ui, label, can_download).clicked() {
             action = OnboardingAction::Download;
@@ -161,8 +166,12 @@ impl SettingsForm {
         pane_heading(
             ui,
             "開啟系統權限",
-            "按下每一列的「開啟」，在系統設定中允許 lailaisay。授權後這裡會自動更新。",
+            "按下每一列的「開啟」前往系統設定。授權後這裡會自動更新。",
         );
+        #[cfg(target_os = "macos")]
+        if let Some(hint) = crate::macos_runtime::permission_app_hint() {
+            note(ui, hint);
+        }
         for pane in view.platform.required_permissions() {
             let (title, detail) = PRIVACY_ROWS
                 .iter()

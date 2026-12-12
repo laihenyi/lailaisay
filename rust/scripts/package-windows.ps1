@@ -60,6 +60,23 @@ Keep all lailaisay-whisper-*.exe files beside lailaisay-app.exe.
     Set-Content -Path (Join-Path $DestDir "README.txt") -Value $readme -Encoding UTF8
 }
 
+function Write-PortableArchive {
+    param([string]$Directory, [switch]$IncludeChecksum)
+    $zipPath = Join-Path (Split-Path -Parent $Directory) 'lailaisay-windows.zip'
+    foreach ($file in @($zipPath, "$zipPath.sha256")) {
+        if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
+    }
+    Compress-Archive -LiteralPath $Directory -DestinationPath $zipPath
+    if ($IncludeChecksum) {
+        $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        "$hash  $(Split-Path -Leaf $zipPath)" | Set-Content -LiteralPath "$zipPath.sha256" -Encoding ASCII
+    }
+    Write-Host "Wrote $zipPath"
+}
+
+if (-not $LayoutOnly) {
+    $version = & (Join-Path $PSScriptRoot 'package-windows-installer.ps1') -VersionOnly
+}
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 Get-ChildItem -Path $OutDir -Force | Remove-Item -Recurse -Force
 
@@ -72,12 +89,7 @@ if ($LayoutOnly) {
         Copy-Item $winMd (Join-Path $OutDir "WINDOWS.md")
     }
     Write-Host "Laid out $OutDir (layout-only stub)."
-    if ($Zip) {
-        $zipPath = Join-Path (Split-Path $OutDir) "lailaisay-windows.zip"
-        if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
-        Compress-Archive -Path $OutDir -DestinationPath $zipPath
-        Write-Host "Wrote $zipPath"
-    }
+    if ($Zip) { Write-PortableArchive -Directory $OutDir }
     exit 0
 }
 
@@ -143,16 +155,15 @@ $license = Join-Path (Split-Path $Root) "LICENSE"
 if (Test-Path $license) {
     Copy-Item $license (Join-Path $OutDir "LICENSE")
 }
+@{
+    version = $version
+    commit = $env:GITHUB_SHA
+} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutDir 'build-info.json') -Encoding UTF8
 
 Write-Host "Copied $bin → $(Join-Path $OutDir $exeName)"
 Write-Host "Portable folder: $OutDir"
 
-if ($Zip) {
-    $zipPath = Join-Path (Split-Path $OutDir) "lailaisay-windows.zip"
-    if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
-    Compress-Archive -Path $OutDir -DestinationPath $zipPath
-    Write-Host "Wrote $zipPath"
-}
+if ($Zip) { Write-PortableArchive -Directory $OutDir -IncludeChecksum }
 
 Write-Host ""
 Write-Host "Run: $(Join-Path $OutDir $exeName)"

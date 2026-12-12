@@ -1,24 +1,26 @@
-lailaisay is a press-and-hold voice dictation utility for macOS. No account or sign-in is required. It is a menu bar app (LSUIElement) with a Dock icon; the settings window opens from the menu bar icon → 開啟設定 (Settings) or 修正上一句並學習… (Quick-Fix last utterance), or from the setup wizard on first launch.
+lailaisay 1.5.0 (build 13) is a free menu bar dictation app (LSUIElement) for macOS 13 or later, built for Apple silicon and Intel Macs (arm64 and x86_64). No account or sign-in is required. There are no subscriptions or in-app purchases. The interface uses Traditional Chinese.
 
-CHANGES IN VERSION 1.4.1 (BUILD 12)
-- The app is now a universal binary (arm64 + x86_64): the executable and the bundled transcribe.cpp / ggml dylibs contain both slices, built with a macOS 13.0 deployment target. The wizard recommends Cohere Transcribe 2.0 on both architectures. No other behavior changes from build 10.
-- The recommended default on-device speech model is now Cohere Transcribe 2.0 (Q8_0 GGUF, about 2.4 GB), run by the same bundled transcribe.cpp runtime (upgraded to 0.6.0) that already runs Qwen3-ASR and Breeze-ASR-25. It is downloaded once, on the user's request, from huggingface.co (Glimpse-Dictation/Cohere-Transcribe-2.0-gguf); the download size is shown in the wizard before the user starts it. Qwen3-ASR and Breeze-ASR-25 stay available in Settings. The smaller "small" model is still offered in the wizard for a quick test.
-- Fixed a dictionary bug: words that share pinyin but differ in tone (e.g. 時間 / 實踐) are no longer rewritten into each other, and automatic learning no longer stores whole sentences or bulk-imports old history after an upgrade.
-- No new permissions, no new network endpoints, and no third-party AI services: AI polish remains completely absent from this Mac App Store build (removed in build 5), and all learning and optional local corpus storage stays on this Mac.
+WHAT CHANGED
+The full Cohere Transcribe 2.0 Q8 model (about 2.4 GB) remains the recommended default. Users can opt into 極速模式 (Speed mode) with Cohere Transcribe 2.0 Nano Q8 (about 528 MB). It generally produces text faster but can make more transcription errors. Both models run locally using the bundled transcribe.cpp runtime.
 
-HOW TO TEST (first launch)
-1. Launch the app: the setup wizard opens and shows 歡迎使用 lailaisay. Press 開始設定 (Start setup).
-2. 選擇語音模型: keep the recommended Cohere Transcribe 2.0 entry (~2.4 GB) or pick "small" (~466 MB) for a quicker test and press 下載並使用 (Download and use). A progress bar shows bytes and percent until download completes and the model loads.
-3. 開啟系統權限: only the Microphone row appears. Allow Microphone access; the row turns green.
-4. 試用一下: press and HOLD ⌘⇧Space, speak (Traditional Chinese or English), release. Recognized text appears and setup finishes. Press 開始使用 (Start using).
-5. Open TextEdit or Notes, hold ⌘⇧Space, speak, release. Status shows green 已複製 (Copied); paste with ⌘V. This build never injects keystrokes into other apps.
-6. Optional: click menu bar → 修正上一句並學習… to edit the last transcript in the Dictionary pane, copy the fixed text, and teach the local dictionary.
+The app checks Nano Q8 downloads with SHA-256. If you change the selection under 使用模型 (Active model) during a download, the app keeps your latest choice. If the selected model failed to load, the app tries to load it again after you download a fresh copy.
 
-SANDBOX ENTITLEMENTS
-- com.apple.security.device.audio-input: microphone recording while the hotkey is held.
-- com.apple.security.network.client: one-time speech model download (Whisper, Qwen3-ASR, Breeze-ASR-25, or Cohere Transcribe 2.0) from huggingface.co (the app's only network use).
-- com.apple.security.files.user-selected.read-only: importing a custom-dictionary JSON file chosen by the user in an Open panel.
+HOW TO TEST
+1. On first launch, click 開始設定 (Start setup). At 選擇語音模型 (Choose a speech model), pick Nano Q8 to test the new mode or keep the recommended full Q8. Whisper "small" (about 466 MB) is also available. Click 下載並使用 (Download and use). A progress bar shows the download status. Wait for the model to load.
+2. At 開啟系統權限 (System permissions), grant Microphone access. This is the only permission needed for dictation in this edition.
+3. At 試用一下 (Try it), hold ⌘⇧Space, say a sentence in Mandarin or English, and release. When setup finishes, click 開始使用 (Start using).
+4. Open TextEdit, hold ⌘⇧Space, speak, and release. Press ⌘V to paste the transcript. Clipboard output is intentional. The app never injects keystrokes.
+5. To switch modes, use the menu bar icon → 開啟設定 (Settings) → 語音模型 (Speech models). Select 準確模式 (Accuracy) or 極速模式 (Speed). If the model is missing, the button starts with 下載 (Download). Wait for the download, click 儲存設定 (Save settings), and repeat step 4.
+6. To test local dictionary learning, choose 修正上一句並學習… (Correct the last transcript and learn) from the menu bar. This opens 自訂辭典 (Custom dictionary), where you can edit the last transcript, teach a correction, or block unwanted rules. Expand 個人語音練習 to practice phrases. Saving practice recordings and corrections locally is optional.
 
-Global hotkey uses Carbon RegisterEventHotKey (no Accessibility / Input Monitoring permission). Output is clipboard-only in the App Store build. App Privacy ("Data Not Collected") remains accurate.
+Choosing 稍後再說 (Later) dismisses setup. The menu bar shows 需要設定 until setup is complete. In Settings, 一般 (General) lets you change the hotkey and recording options. 權限 (Permissions) shows the microphone status.
 
-Privacy policy: https://github.com/laihenyi/lailaisay/blob/main/PRIVACY.md
+PRIVACY AND SANDBOX
+The global shortcut uses Carbon RegisterEventHotKey. This Mac App Store build does not request Accessibility, Input Monitoring, or Automation. It has no automatic paste, AI polishing, third-party AI services, selection rewriting, advertising, or tracking. Recordings, transcripts, dictionary entries, and optional practice data stay on the Mac.
+
+- com.apple.security.device.audio-input enables microphone recording for dictation.
+- com.apple.security.network.client is used only to download user-selected speech models from Hugging Face. Full Q8 comes from Glimpse-Dictation/Cohere-Transcribe-2.0-gguf and Nano Q8 from handy-computer/cohere-transcribe-2.0-nano-gguf. Other choices include Qwen3-ASR, Whisper, and Breeze-ASR-25. Once the selected model is installed, dictation works offline.
+- com.apple.security.files.user-selected.read-only lets the user select a dictionary JSON file for import.
+
+Privacy policy
+https://github.com/laihenyi/lailaisay/blob/main/PRIVACY.md

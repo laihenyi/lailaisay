@@ -91,6 +91,10 @@ try {
 $upgradeArgs = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/LANG=chinesetraditional', '/TASKS=desktopicon')
 if ((Invoke-TestProcess $Installer $upgradeArgs 'upgrade') -ne 0) { throw 'Upgrade failed' }
 $info = Get-Content (Join-Path $installDir 'build-info.json') -Raw | ConvertFrom-Json
+if ($env:GITHUB_ACTIONS -eq 'true') {
+    $expected = & (Join-Path $PSScriptRoot 'package-windows-installer.ps1') -VersionOnly
+    if ($info.version -ne $expected -or $info.commit -ne $env:GITHUB_SHA) { throw 'Installed build identity mismatch' }
+}
 $registered = Get-ItemProperty $registryPath
 if ($registered.DisplayName -ne 'lailaisay') { throw 'Product display name was not upgraded' }
 if ($registered.DisplayVersion -ne $info.version) { throw 'Installed version mismatch' }

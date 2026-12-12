@@ -12,7 +12,9 @@ Run from `rust/`:
 open dist/lailaisay.app
 ```
 
-The bundle contains `Contents/MacOS/lailaisay-app`, the application icon and font license. The package script uses ad-hoc signing for local tests; this is not Developer ID signing or notarization. For an outside-App-Store build, see [Developer ID + notarization](#outside-app-store-developer-id--notarization).
+Local builds appear as **lailaisay 測試版** (`com.yikai.lailaisay.preview`). Their macOS privacy grants are separate from the release app. Each ad-hoc rebuild can require fresh consent. Both variants use the same settings, dictionary and model folders. Quit the other copy before testing the global hotkey.
+
+If a grant appears enabled but the hotkey stays inactive, check the path on the permissions pane against the running app. Compare the signing requirements of the two copies with `codesign -dr - "/path/to/lailaisay.app"`. Use the same signed copy for repeated tests. See [Apple TN3127](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements) and [Developer ID + notarization](#outside-app-store-developer-id--notarization).
 
 macOS packaging builds the host architecture by default. `--universal` builds `aarch64-apple-darwin` and `x86_64-apple-darwin`, then `lipo`s the executable and every bundled dylib into one universal2 `lailaisay.app` (Apple Silicon + Intel); `--target x86_64-apple-darwin` makes an Intel-only bundle. The cargo build runs with `MACOSX_DEPLOYMENT_TARGET` set from `LSMinimumSystemVersion` (13.0) so the C++ dylibs do not inherit the build machine's OS version. **Intel status: builds, passes the unit tests and runs recognition under Rosetta (Apple GPU), but has not been run on real Intel hardware** (Intel GPU Metal and CPU speed are unmeasured). Onboarding recommends Cohere Transcribe 2.0 on both architectures (Qwen3-ASR 0.6B is the lighter fallback).
 
@@ -34,8 +36,7 @@ Do not commit `.p8` keys, passwords, or Issuer secrets.
 
 ```sh
 cd rust
-./scripts/package-macos-app.sh
-# optional offline Developer ID sign (no notarytool, no timestamp server):
+# Prepare the release identity before notarization. The preview is rejected.
 CODESIGN_IDENTITY="59AB8A1C4CFF401054F0D3CE0287208BB0032156" \
   ./scripts/package-macos-app.sh --developer-id
 ```
@@ -103,13 +104,14 @@ Gatekeeper should accept the stapled app as notarized. Then smoke-test that bund
 
 檢查項目（每項記錄實際結果）：
 1. 啟動後自動出現「歡迎使用 lailaisay」，按「開始設定」進入模型步驟。
-2. 模型步驟預設選中推薦模型；下載顯示狀態；完成後自動載入並進入權限步驟（權限已授權則直接進入試用）。
+2. 模型步驟預設選中完整版 Cohere Transcribe 2.0 Q8，另可選 Nano Q8 極速模式（約 528 MB）或 small。選 Nano 後按「下載並使用」，確認顯示進度並自動載入，接著進入權限步驟（權限已授權則直接進入試用）。
 3. 權限步驟：麥克風出現系統彈窗；輔助使用與輸入監控按「開啟」跳到系統設定；授權後該列自動變綠。
 4. 若授權後快捷鍵未啟用，出現「重新啟動 lailaisay」，按下後新實例啟動且精靈回到試用步驟。
 5. 試用步驟：按住快捷鍵說一句話，下方出現文字，自動進入「設定完成」。
 6. 按「開始使用」後視窗收到選單列；退出再開，不再出現精靈。
 7. 中途按「稍後再說」或直接結束，再開：精靈再次出現；選單列提示「需要設定」。
 8. 既有使用者（`hex_settings.json` 已存在、模型與權限正常）啟動時不出現精靈。
+9. 在「設定 → 語音模型」切換準確模式與極速模式。確認已安裝的模型不重複下載，儲存後切換常駐模型，重開後仍保留選擇。下載期間改選其他模型時，下載完成應保留最後的選擇。
 
 按鈕不必用手點：egui 透過 accesskit 把精靈的按鈕暴露成 `AXButton`，但 System Events 會依 bundle id 把同名 App 的實例當成同一個，兩個實例同時跑時拿到的是同一棵樹。要用 PID 範圍的 `AXUIElementCreateApplication` ＋ `AXUIElementPerformAction(kAXPressAction)` 才準（元件的文字在 `AXTitle`／`AXValue`，不在 `AXName`）。試用步驟按快捷鍵時文字會貼到前景 App，先把精靈視窗留在前景。
 

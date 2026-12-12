@@ -1,16 +1,19 @@
-lailaisay is a menu-bar dictation tool. Hold a hotkey, speak, and release: speech recognition runs on your Mac, the text lands on the clipboard, and ⌘V pastes it into any app.
+Hold ⌘⇧Space, speak, then release. lailaisay turns your speech into text on your Mac and copies it to the clipboard. Press ⌘V to paste it into a note, message, or document.
 
-Features
-• Fully offline speech recognition: Cohere Transcribe 2.0 (recommended default), Qwen3-ASR, Whisper (tiny to large-v3-turbo), and Breeze-ASR-25 (Taiwan Mandarin & code-switching), accelerated with Metal on Apple Silicon. Audio never leaves your computer.
-• Built for Traditional Chinese: zero-loss capture with adaptive VAD, Taiwan-style characters, pause punctuation, number and list shaping, and filler-word removal. English and mixed-language input work too.
-• Continuous local learning: Taiwan-Mandarin phonetic and heteronym correction, dynamic vocabulary biasing, and a built-in Quick-Fix card to correct the last utterance, teach new terms immediately, or block unwanted rules.
-• Configurable hotkey with hold-to-talk and double-tap lock.
+Choose a speech model
+• Accuracy mode uses the full Cohere Transcribe 2.0 Q8 model (about 2.4 GB). It's the recommended default, especially if you often dictate names or technical terms.
+• Speed mode uses Cohere Transcribe 2.0 Nano Q8 (about 528 MB). This smaller model typically returns text faster, but it may make more mistakes.
+• You can also choose Qwen3-ASR, Whisper, or Breeze-ASR-25. Once you download a model, you can dictate offline on an Apple silicon or Intel Mac.
 
-How it works
-1. Pick and download a speech model on first launch
-2. Allow the microphone
-3. Hold ⌘⇧Space, speak, release
-4. Press ⌘V in any text field
+Built for Traditional Chinese
+• Dictate in Taiwanese Mandarin, English, or a mix of both. lailaisay can convert text to Taiwan's preferred characters, add punctuation at pauses, format numbers and lists, and remove filler words.
+• If a word keeps coming out wrong, choose 修正上一句並學習… from the menu bar. Correct the last transcript and teach your personal dictionary the term you use.
+• Customize the shortcut or double-tap it to record longer passages hands-free.
+
+Get started
+1. Choose a model on first launch and click 下載並使用 (Download and use).
+2. Allow microphone access. Hold ⌘⇧Space, speak, then release.
+3. Press ⌘V where you want the text to appear.
 
 Privacy
-Speech recognition and dictionary learning run entirely on your Mac. No recording and no text is ever sent to any AI service; the only network connection this app makes is downloading speech model files (Cohere Transcribe, Qwen3-ASR, Whisper, or Breeze-ASR-25) from Hugging Face.
+Dictation in the Mac App Store edition requires only microphone access. Speech recognition and dictionary learning run on your Mac. The app never uploads recordings or transcripts. It connects to the internet only to download speech models from Hugging Face.

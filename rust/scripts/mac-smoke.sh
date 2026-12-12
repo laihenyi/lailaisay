@@ -49,10 +49,10 @@ echo "OK: pipeline printed 去台南。 No Accessibility / mic / paste was requi
 echo
 echo "Next (on a Mac — these need human TCC clicks):"
 echo "  1. Read  $RUST_ROOT/MAC_SMOKE.md"
-echo "  2. $HERE/package-macos-app.sh          # → dist/lailaisay.app (com.yikai.lailaisay)"
+echo "  2. $HERE/package-macos-app.sh          # → dist/lailaisay.app (com.yikai.lailaisay.preview)"
 echo "  3. open dist/lailaisay.app"
 echo "  4. System Settings → Privacy & Security → Accessibility"
-echo "     + Input Monitoring + Microphone  (enable lailaisay.app, not Terminal)"
+echo "     + Input Monitoring + Microphone  (enable lailaisay 測試版)"
 echo "  5. Settings opens immediately (sections + status strip). Pick a ggml"
 echo "     model or Download selected → 儲存 Save. Quit from the tray or 結束 lailaisay."
 echo "  6. Hold the hotkey (⌘⇧Space or your configured fn-only chord), speak, release."

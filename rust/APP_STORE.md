@@ -1,5 +1,7 @@
 # lailaisay Mac App Store 上架準備
 
+每次上架都依[三版上架清單](../RELEASE_CHECKLIST.md)準備 Mac App Store、Windows 與 GitHub 公開版。以下單獨打包的指令供開發與測試使用。正式上傳前，`fastlane mac release` 會先驗證本次三版候選檔案。
+
 > 建立日期：2026-09-21。憑證與流程改寫自 `PilotApp_Flutter_Standalone/docs/ios_release_guide.md`、`docs/ios_certificate_info.md` 與 `ios/fastlane/Fastfile`。密碼、私鑰內容一律不寫進本 repo。
 
 ## 0. App Store 建置變體（cargo feature `appstore`）
@@ -157,14 +159,14 @@ ruby rust/fastlane/tests/fastfile_drift_test.rb
 
 ### 5.4 之後每次更新的標準流程
 
-1. 改碼、測試（`cargo test --workspace --features lailaisay-stt/process-whisper`，以 `--features appstore` 重跑 app/paste crate 測試，並執行 `./scripts/check_fastlane_tests.sh`）。
-2. 版本號：`macos/Info.plist` 的 `CFBundleShortVersionString` 改為新行銷版本（例 `1.3`），`CFBundleVersion` 遞增（每次上傳都要比 App Store Connect 上最新的大），`Cargo.toml` workspace 版本同步更新。
+1. 改碼、測試（`cargo test --locked --workspace --features lailaisay-stt/process-whisper`，以 `--features appstore` 重跑 app/paste crate 測試）。
+2. 同步更新 `macos/Info.plist`、`Cargo.toml` 和 `Cargo.lock` 的三段版號。每次上傳的 `CFBundleVersion` 都要比 App Store Connect 最新的建置號大。
 3. App Store Connect 若沒有該行銷版本的紀錄，`fastlane mac release` 會自動建立；更新 `metadata/*/release_notes.txt`、`description.txt` 與 `review_information/notes.txt`（`Fastfile` 會於上傳前自動驗證 `name`/`subtitle`/`keywords`/`promotional_text`/`description`/`release_notes` 與 review notes ≤4000 字元上限）。
-4. `./scripts/package-macos-app.sh --app-store` → `dist/lailaisay.pkg`；跑 `./scripts/check_fastlane_tests.sh` 確認全部通過無 SKIP。
+4. 更新 `release-notes/<版本>.md`，提交候選版本。依[三版上架清單](../RELEASE_CHECKLIST.md)建置、執行 Fastlane 回歸測試、完成公證並核對同一提交的 Windows 檔案。下列對外操作需取得相應授權。
 5. `fastlane mac release`（檢查版本、驗證 metadata 與 review notes 長度、上傳 pkg + metadata + 截圖，設 `automatic_release: true`）。若僅改文案不傳新 pkg，可跑 `fastlane mac update_metadata`。
 6. 送審：`fastlane mac submit_review` 會自動輪詢等到新 build 狀態變 `VALID`、綁定至該版本、執行 `asc validate` 預檢（與 `fastlane mac validate_release` 相同）、強制設為審核通過後自動發佈（`AFTER_APPROVAL`）並送審（遇 fastlane 舊 submission 卡關時自動 fallback 至 `asc review submit`）。
 7. 送審後跑 `./scripts/release_status.sh` 一次看齊 ASC 線上版、編輯中／送審版、最新 builds 與公開 Mac App Store 狀態。
-8. 提交 `macos/Info.plist`、`Cargo.toml`、`Cargo.lock` 與 metadata 變更到 git，並記錄於 §5.0。
+8. 記錄實際的上傳及送審結果，核對商店建置號與候選版一致。
 9. **被拒後重送**：修正後 `CFBundleVersion` 遞增、`fastlane mac beta` 上傳新 build；`fastlane mac submit_review` 或 `asc review submit --app 6814312066 --platform MAC_OS --version <版本> --build-id <buildId> --confirm`（先加 `--dry-run` 預覽；§5.5）一次完成綁定與重送。要回覆 Apple 拒審訊息時注意：submission details 頁的「訊息」區**沒有回覆輸入框**（2026-09-27 於被拒與 DEVELOPER_REJECTED 狀態皆確認），回覆內容寫進審查備註（App Review Information）即可，審核員重審時以此為準。
 
 送審前檢查私有 API：`nm -u dist/lailaisay.app/Contents/MacOS/lailaisay-app | grep -E 'CGS|SLS'` 應為空（`CGShieldingWindowLevel` 是公開 API，可忽略）。升級 eframe/winit 時要重新套用 `vendor/winit` 的修改。

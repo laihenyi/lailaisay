@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build rust/dist/lailaisay.app (bundle id com.yikai.lailaisay) from the release lailaisay-app binary.
+# Build rust/dist/lailaisay.app from the release lailaisay-app binary.
+# Ad-hoc builds use a separate privacy identity (com.yikai.lailaisay.preview).
 #
 # On a Mac (Apple Silicon):
 #   ./scripts/package-macos-app.sh
@@ -13,8 +14,8 @@
 #
 # --app-store builds the sandboxed Mac App Store variant (cargo feature
 # `appstore`), embeds macos/lailaisay-appstore.provisionprofile, signs with the
-# Mac App Distribution identity and writes dist/lailaisay.pkg for upload
-# (fastlane mac beta / release). See APP_STORE.md.
+# Mac App Distribution identity and writes dist/lailaisay.pkg. For all three
+# release channels use prepare_release.py as described in RELEASE_CHECKLIST.md.
 #
 # On Linux CI this script can validate the layout without linking whisper/mic:
 #   ./scripts/package-macos-app.sh --layout-only
@@ -79,14 +80,16 @@ Usage: package-macos-app.sh [--layout-only] [--skip-build] [--zip] [--universal]
                   productbuild → dist/lailaisay.pkg signed with the
                   "3rd Party Mac Developer Installer" identity.
 
-Default (no --target / --universal) builds the host architecture only.
+Default builds the host architecture with a separate preview bundle ID.
+Use --developer-id before notarization.
 
 Environment:
-  TOK_FEATURES        Cargo features (default: mic,whisper; with --app-store
-                      mic,whisper,appstore). Ignored with --layout-only.
+  LAILAISAY_DIST_DIR  Absolute output directory (default: rust/dist).
+  TOK_FEATURES        Cargo features (default: mic,whisper,qwen; with --app-store
+                      mic,whisper,appstore,qwen). Ignored with --layout-only.
   TOK_APP_BIN         Path to an already-built lailaisay-app binary.
   TOK_CARGO_TARGET    Default cargo target if --target is omitted.
-  CODESIGN_IDENTITY   Required with --developer-id (Developer ID Application identity).
+  CODESIGN_IDENTITY   Override the pinned Developer ID Application identity.
   APPSTORE_APP_IDENTITY        --app-store app signing identity (default: 3rd Party Mac Developer Application).
   APPSTORE_INSTALLER_IDENTITY  --app-store pkg signing identity (default: 3rd Party Mac Developer Installer).
 EOF
@@ -138,7 +141,11 @@ if [[ -z "$FEATURES" ]]; then
   fi
 fi
 
-DIST="$ROOT/dist"
+DIST="${LAILAISAY_DIST_DIR:-$ROOT/dist}"
+if [[ "$DIST" != /* || "$DIST" == / ]]; then
+  echo "LAILAISAY_DIST_DIR must be an absolute output directory." >&2
+  exit 2
+fi
 APP="$DIST/lailaisay.app"
 MACOS="$APP/Contents/MacOS"
 RES="$APP/Contents/Resources"
@@ -190,7 +197,8 @@ if [[ "$DEVELOPER_ID" -eq 1 ]]; then
     echo "On Linux use --layout-only, then notarize on the maintainer Mac." >&2
     exit 1
   fi
-  if [[ -z "${CODESIGN_IDENTITY:-}" ]]; then
+  CODESIGN_IDENTITY="${CODESIGN_IDENTITY:-$DEFAULT_IDENTITY}"
+  if [[ "$CODESIGN_IDENTITY" == "-" ]]; then
     echo "--developer-id requires CODESIGN_IDENTITY." >&2
     echo "  CODESIGN_IDENTITY='$DEFAULT_IDENTITY' $0 --developer-id" >&2
     exit 1
@@ -219,12 +227,8 @@ if [[ ! -f "$PLIST_SRC" ]]; then
   exit 1
 fi
 
-if ! grep -q "$BUNDLE_ID" "$PLIST_SRC"; then
+if [[ "$(python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb"))["CFBundleIdentifier"])' "$PLIST_SRC")" != "$BUNDLE_ID" ]]; then
   echo "Info.plist must set CFBundleIdentifier $BUNDLE_ID" >&2
-  exit 1
-fi
-if grep -A1 '<key>CFBundleIdentifier</key>' "$PLIST_SRC" | grep -q 'xyz.2qs.Tok'; then
-  echo "Info.plist must not use xyz.2qs.Tok as the live bundle id" >&2
   exit 1
 fi
 if ! grep -q 'LSUIElement' "$PLIST_SRC"; then
@@ -248,7 +252,24 @@ fi
 
 rm -rf "$APP"
 mkdir -p "$MACOS" "$RES"
-cp "$PLIST_SRC" "$APP/Contents/Info.plist"
+# TCC associates an ad-hoc binary with its code hash. Sharing the release
+# identifier would let granting this build displace the installed app's grants.
+PACKAGE_ID="$BUNDLE_ID"
+if [[ "$DEVELOPER_ID" -eq 0 && "$APP_STORE" -eq 0 ]]; then
+  PACKAGE_ID="$BUNDLE_ID.preview"
+  python3 - "$PLIST_SRC" "$APP/Contents/Info.plist" "$PACKAGE_ID" <<'PY'
+import plistlib, sys
+
+with open(sys.argv[1], "rb") as src:
+    info = plistlib.load(src)
+info["CFBundleIdentifier"] = sys.argv[3]
+info["CFBundleDisplayName"] = info["CFBundleName"] = "lailaisay 測試版"
+with open(sys.argv[2], "wb") as dest:
+    plistlib.dump(info, dest, sort_keys=False)
+PY
+else
+  cp "$PLIST_SRC" "$APP/Contents/Info.plist"
+fi
 cp "$ROOT/crates/lailaisay-app/assets/fonts/OFL.txt" "$RES/FONT-LICENSE.txt"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
@@ -310,7 +331,7 @@ else
 
   build_target() {
     local triple="$1"
-    local cmd=(cargo build --release -p lailaisay-app --features "$FEATURES")
+    local cmd=(cargo build --locked --release -p lailaisay-app --features "$FEATURES")
     if [[ -n "$triple" ]]; then
       if command -v rustup >/dev/null 2>&1; then rustup target add "$triple"; fi
       cmd+=(--target "$triple")
@@ -441,7 +462,7 @@ if [[ "$APP_STORE" -eq 1 ]]; then
     productbuild --component "$APP" /Applications \
       --sign "$APPSTORE_INSTALLER_IDENTITY" \
       "$PKG"
-    echo "Wrote $PKG (upload with: fastlane mac beta | fastlane mac release)"
+    echo "Wrote $PKG (verify locally with fastlane mac verify_package)"
   fi
 elif [[ "$DEVELOPER_ID" -eq 1 ]]; then
   # Preflight already checked Darwin, CODESIGN_IDENTITY, entitlements, and the
@@ -474,7 +495,7 @@ fi
 
 echo
 echo "lailaisay.app: $APP"
-echo "Bundle id: $BUNDLE_ID"
+echo "Bundle id: $PACKAGE_ID"
 if [[ "$UNIVERSAL" -eq 1 ]]; then
   echo "Arch: universal (arm64 + x86_64)"
 elif [[ -n "$CARGO_TARGET" ]]; then
@@ -483,5 +504,9 @@ else
   echo "Arch: host ($(uname -m))"
 fi
 echo "Models dir on Mac: ~/Library/Application Support/${BUNDLE_ID}/models/"
-echo "Grant TCC to lailaisay.app (not Terminal) after the first launch."
+if [[ "$PACKAGE_ID" != "$BUNDLE_ID" ]]; then
+  echo "Grant permissions to lailaisay 測試版. Rebuilding the ad-hoc app can require fresh consent."
+else
+  echo "Grant permissions to lailaisay.app after the first launch."
+fi
 echo "If that models folder is empty, lailaisay copies model weights from the previous bundle cache once."

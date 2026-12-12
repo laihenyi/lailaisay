@@ -9,6 +9,14 @@ pub const LEGACY_MACOS_SUPPORT_NAME: &str = "xyz.2qs.Tok";
 /// Windows Roaming AppData folder (`%APPDATA%\Tok`). Product-name equivalent of `com.yikai.lailaisay`.
 pub const WINDOWS_APP_DIR: &str = "Tok";
 
+/// A speed-first model. Only use it when explicitly selected, including during migration.
+pub const COHERE_NANO_Q8_FILENAME: &str = "cohere-transcribe-2.0-nano-Q8_0.gguf";
+
+pub fn is_cohere_nano_q8(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case(COHERE_NANO_Q8_FILENAME))
+}
+
 /// Settings JSON. Preserve the existing macOS path (`~/Documents/hex_settings.json`).
 pub fn settings_path() -> PathBuf {
     if let Ok(p) = std::env::var("TOK_CONFIG") {
@@ -311,7 +319,10 @@ fn first_usable_non_weak_local_model(dir: &Path) -> Option<String> {
     files.sort();
     files.into_iter().find_map(|p| {
         let name = p.file_name()?.to_str()?;
-        if !looks_like_whisper_weight(name) || whisper_filename_is_tiny_or_small(name) {
+        if !looks_like_whisper_weight(name)
+            || whisper_filename_is_tiny_or_small(name)
+            || is_cohere_nano_q8(&p)
+        {
             return None;
         }
         Some(p.to_string_lossy().into_owned())
@@ -467,6 +478,22 @@ mod tests {
         assert!(remapped_legacy_whisper_model(&unrelated).is_none());
         restore_env("TOK_MODELS_DIR", prev);
         let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn cohere_nano_is_opt_in_even_during_macwhisper_migration() {
+        let dir = unique_temp("nano-opt-in");
+        std::fs::create_dir_all(&dir).unwrap();
+        let nano = dir.join("cohere-transcribe-2.0-nano-Q8_0.gguf");
+        let full = dir.join("cohere-transcribe-2.0-Q8_0.gguf");
+        std::fs::write(&nano, b"nano").unwrap();
+        let nano_only = first_usable_non_weak_local_model(&dir);
+        std::fs::write(&full, b"full").unwrap();
+        let with_full = first_usable_non_weak_local_model(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(nano_only, None);
+        assert_eq!(with_full.map(PathBuf::from), Some(full));
+        assert!(remapped_selected_whisper_model(&nano.to_string_lossy()).is_none());
     }
 
     #[test]

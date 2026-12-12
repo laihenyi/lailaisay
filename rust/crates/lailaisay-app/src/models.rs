@@ -5,6 +5,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use lailaisay_core::{models_dir, remapped_selected_whisper_model, LailaisaySettings};
+use sha2::{Digest, Sha256};
 
 const DEFAULT_HF_BASE: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
 
@@ -17,7 +18,27 @@ pub struct CatalogEntry {
     pub min_bytes: u64,
 }
 
-/// Official ggerganov/whisper.cpp ggml files (multilingual, plus large-v3-turbo).
+pub const COHERE_Q8: CatalogEntry = CatalogEntry {
+    id: "cohere-transcribe-2.0",
+    filename: "cohere-transcribe-2.0-Q8_0.gguf",
+    label: "Cohere Transcribe 2.0 Q8 · 準確（推薦）",
+    size_hint: "~2.4 GB",
+    min_bytes: 2_000_000_000,
+};
+
+pub const COHERE_NANO_Q8: CatalogEntry = CatalogEntry {
+    id: "cohere-transcribe-2.0-nano",
+    filename: lailaisay_core::paths::COHERE_NANO_Q8_FILENAME,
+    label: "Cohere Transcribe 2.0 Nano Q8 · 極速模式",
+    size_hint: "~528 MB",
+    min_bytes: 527_797_280,
+};
+
+// Pin the same Nano conversion used for the accuracy and latency comparison.
+const NANO_REVISION: &str = "e964315c3683c5c767418452ccce0819f455ac11";
+const NANO_SHA256: &str = "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89";
+
+/// Downloadable whisper.cpp and transcribe.cpp weights.
 pub const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         id: "tiny",
@@ -61,13 +82,8 @@ pub const CATALOG: &[CatalogEntry] = &[
         size_hint: "~1.6 GB",
         min_bytes: 500_000_000,
     },
-    CatalogEntry {
-        id: "cohere-transcribe-2.0",
-        filename: "cohere-transcribe-2.0-Q8_0.gguf",
-        label: "Cohere Transcribe 2.0 Q8 · 準確（推薦）",
-        size_hint: "~2.4 GB",
-        min_bytes: 2_000_000_000,
-    },
+    COHERE_Q8,
+    COHERE_NANO_Q8,
     CatalogEntry {
         id: "qwen3-asr-1.7b",
         filename: "Qwen3-ASR-1.7B-Q4_K_M.gguf",
@@ -85,7 +101,7 @@ pub const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         id: "qwen3-asr-0.6b",
         filename: "Qwen3-ASR-0.6B-Q8_0.gguf",
-        label: "Qwen3-ASR 0.6B Q8 · 最快",
+        label: "Qwen3-ASR 0.6B Q8 · 輕量",
         size_hint: "~850 MB",
         min_bytes: 600_000_000,
     },
@@ -135,12 +151,15 @@ pub struct FoundModel {
     pub source: ModelSource,
 }
 
-/// Catalog entries this build can actually run (no Qwen3-ASR / Breeze-ASR-25 without `qwen`/macOS).
+fn supported_model(path: &Path) -> bool {
+    lailaisay_stt::transcribe_cpp_supported() || !lailaisay_stt::is_transcribe_cpp_model(path)
+}
+
+/// Catalog entries this build can actually run.
 pub fn visible_catalog() -> impl Iterator<Item = &'static CatalogEntry> {
-    CATALOG.iter().filter(|e| {
-        lailaisay_stt::transcribe_cpp_supported()
-            || !lailaisay_stt::is_transcribe_cpp_model(Path::new(e.filename))
-    })
+    CATALOG
+        .iter()
+        .filter(|e| supported_model(Path::new(e.filename)))
 }
 
 pub fn catalog_by_id(id: &str) -> Option<&'static CatalogEntry> {
@@ -207,9 +226,14 @@ fn breeze_catalog_url(entry: &CatalogEntry) -> Option<String> {
     ))
 }
 
-/// Cohere Transcribe 2.0 GGUF (Q8_0) as converted by Glimpse-Dictation, a third-party
-/// conversion of Cohere's BF16 weights for transcribe.cpp (architecture `cohere_v2`).
+/// The full and Nano Q8_0 conversions are hosted by different publishers.
 fn cohere_catalog_url(entry: &CatalogEntry) -> Option<String> {
+    if entry.id == COHERE_NANO_Q8.id {
+        return Some(format!(
+            "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/{NANO_REVISION}/{}",
+            entry.filename
+        ));
+    }
     if !lailaisay_stt::is_cohere_transcribe_gguf_model(Path::new(entry.filename)) {
         return None;
     }
@@ -275,8 +299,18 @@ pub fn macwhisper_models_dir() -> PathBuf {
     library_support_dir().join("MacWhisper").join("models")
 }
 
+pub(crate) fn usable_model_file(path: &Path) -> bool {
+    if !supported_model(path) {
+        return false;
+    }
+    if lailaisay_core::paths::is_cohere_nano_q8(path) {
+        return file_looks_complete(path, COHERE_NANO_Q8.min_bytes);
+    }
+    path.is_file()
+}
+
 fn push_unique(out: &mut Vec<FoundModel>, path: PathBuf, source: ModelSource) {
-    if !lailaisay_stt::transcribe_cpp_supported() && lailaisay_stt::is_transcribe_cpp_model(&path) {
+    if !usable_model_file(&path) {
         return;
     }
     if out.iter().any(|e| e.path == path) {
@@ -337,14 +371,10 @@ pub fn friendly_model_label(model: &FoundModel) -> String {
         "ggml-medium.bin" => "Medium · 較高品質",
         "ggml-large-v3.bin" => "Large v3 · 高品質",
         "ggml-large-v3-turbo.bin" => "Large v3 Turbo · 高品質、較快速",
-        "cohere-transcribe-2.0-Q8_0.gguf" => "Cohere Transcribe 2.0 Q8 · 準確",
-        "Qwen3-ASR-1.7B-Q4_K_M.gguf" => "Qwen3-ASR 1.7B Q4 · 準確、快",
-        "Qwen3-ASR-1.7B-Q8_0.gguf" => "Qwen3-ASR 1.7B Q8",
-        "Qwen3-ASR-0.6B-Q8_0.gguf" => "Qwen3-ASR 0.6B Q8 · 最快",
-        "Qwen3-ASR-0.6B-Q4_K_M.gguf" => "Qwen3-ASR 0.6B Q4",
-        "Breeze-ASR-25-Q4_K_M.gguf" => "Breeze-ASR-25 Q4 · 台灣華語／中英夾雜",
-        "Breeze-ASR-25-Q8_0.gguf" => "Breeze-ASR-25 Q8 · 台灣華語高精度",
-        _ => &name,
+        _ => CATALOG
+            .iter()
+            .find(|e| e.filename.eq_ignore_ascii_case(&name))
+            .map_or(name.as_str(), |e| e.label.trim_end_matches("（推薦）")),
     };
     format!("{} ({}){size}", friendly, model.source.tag())
 }
@@ -372,18 +402,18 @@ pub fn resolve_whisper_model(settings: &LailaisaySettings) -> Option<PathBuf> {
             let remapped = remapped_selected_whisper_model(raw);
             let candidate = remapped.as_deref().unwrap_or(raw);
             let as_is = PathBuf::from(candidate);
-            if as_is.is_file() {
+            if usable_model_file(&as_is) {
                 return Some(as_is);
             }
             let in_dir = models_dir().join(candidate);
-            if in_dir.is_file() {
+            if usable_model_file(&in_dir) {
                 return Some(in_dir);
             }
         }
     }
     if let Ok(env) = std::env::var("TOK_WHISPER_MODEL") {
         let p = PathBuf::from(env);
-        if p.is_file() {
+        if usable_model_file(&p) {
             return Some(p);
         }
     }
@@ -421,6 +451,19 @@ pub struct DownloadProgress {
 /// How often [`download_catalog_model_with`] samples the partial file.
 const PROGRESS_TICK: Duration = Duration::from_millis(200);
 
+/// Run on the download thread, never on the UI or per-utterance path.
+fn verify_download(entry: &CatalogEntry, path: &Path) -> Result<(), String> {
+    if entry.id == COHERE_NANO_Q8.id {
+        let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let mut hash = Sha256::new();
+        std::io::copy(&mut file, &mut hash).map_err(|e| e.to_string())?;
+        if format!("{:x}", hash.finalize()) != NANO_SHA256 {
+            return Err("Nano Q8 模型檔驗證失敗，請重新下載。".into());
+        }
+    }
+    Ok(())
+}
+
 /// [`download_catalog_model`] that reports progress while curl runs, so the
 /// Settings and onboarding panes can draw a bar instead of a static 「下載中…」.
 pub fn download_catalog_model_with(
@@ -429,7 +472,7 @@ pub fn download_catalog_model_with(
 ) -> Result<PathBuf, String> {
     let entry = catalog_by_id(id).ok_or_else(|| format!("unknown catalog model {id:?}"))?;
     let dest = catalog_dest(entry);
-    if file_looks_complete(&dest, entry.min_bytes) {
+    if file_looks_complete(&dest, entry.min_bytes) && verify_download(entry, &dest).is_ok() {
         return Ok(dest);
     }
     if let Some(parent) = dest.parent() {
@@ -485,6 +528,10 @@ pub fn download_catalog_model_with(
             "download of {} looks truncated ({} bytes, expected at least {})",
             entry.filename, len, entry.min_bytes
         ));
+    }
+    if let Err(err) = verify_download(entry, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
     }
     std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
     report(DownloadProgress { done: len, total: Some(len) });
@@ -592,8 +639,15 @@ mod tests {
                 );
             } else if lailaisay_stt::is_cohere_transcribe_gguf_model(Path::new(entry.filename)) {
                 cohere += 1;
+                let repo = match entry.id {
+                    "cohere-transcribe-2.0" => "Glimpse-Dictation/Cohere-Transcribe-2.0-gguf",
+                    "cohere-transcribe-2.0-nano" => {
+                        "handy-computer/cohere-transcribe-2.0-nano-gguf"
+                    }
+                    _ => panic!("unexpected Cohere model {}", entry.id),
+                };
                 assert!(
-                    url.contains("huggingface.co/Glimpse-Dictation/Cohere-Transcribe-2.0-gguf")
+                    url.starts_with(&format!("https://huggingface.co/{repo}/resolve/"))
                         && url.ends_with(entry.filename),
                     "{url}"
                 );
@@ -603,7 +657,7 @@ mod tests {
         }
         assert_eq!(qwen, 4);
         assert_eq!(breeze, 2);
-        assert_eq!(cohere, 1);
+        assert_eq!(cohere, 2);
     }
 
     #[test]
@@ -619,6 +673,59 @@ mod tests {
         // Only one entry carries the recommendation label.
         assert_eq!(CATALOG.iter().filter(|e| e.label.contains("推薦")).count(), 1);
         assert!(c.label.contains("推薦"));
+    }
+
+    #[test]
+    fn nano_q8_is_an_optional_cohere_model_with_its_own_download() {
+        let nano = catalog_by_id("cohere-transcribe-2.0-nano").expect("Nano Q8 in catalog");
+        let full = catalog_by_id("cohere-transcribe-2.0").unwrap();
+        assert_eq!(nano.filename, "cohere-transcribe-2.0-nano-Q8_0.gguf");
+        assert_ne!(catalog_dest(nano), catalog_dest(full));
+        assert_eq!(nano.size_hint, "~528 MB");
+        assert_eq!(nano.min_bytes, 527_797_280);
+        assert!(nano.label.contains("Nano Q8") && nano.label.contains("極速模式"));
+        assert!(!nano.label.contains("推薦"));
+        let url = catalog_url(nano);
+        assert!(
+            url.starts_with(
+                "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/"
+            ),
+            "{url}"
+        );
+        assert!(url.ends_with(&format!("/{}", nano.filename)), "{url}");
+        let path = Path::new(nano.filename);
+        assert_eq!(
+            lailaisay_stt::backend_for_model(path),
+            lailaisay_stt::BackendKind::TranscribeCpp
+        );
+        let label = friendly_model_label(&FoundModel {
+            path: path.to_owned(),
+            source: ModelSource::Local,
+        });
+        assert!(
+            label.contains("Nano Q8") && label.contains("極速模式"),
+            "{label}"
+        );
+        assert_eq!(
+            visible_catalog().any(|e| e.id == nano.id),
+            lailaisay_stt::transcribe_cpp_supported()
+        );
+    }
+
+    #[test]
+    fn nano_rejects_a_truncated_file_and_bad_download_hash() {
+        let dir = std::env::temp_dir().join(format!("lailaisay-nano-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(COHERE_NANO_Q8.filename);
+        std::fs::write(&path, b"GGUF").unwrap();
+        let valid = usable_model_file(&path);
+        let result = verify_download(&COHERE_NANO_Q8, &path);
+        let mut found = Vec::new();
+        push_dir(&mut found, &dir, ModelSource::Local);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(!valid && found.is_empty());
+        assert!(result.unwrap_err().contains("驗證失敗"));
+        assert!(!usable_model_file(&path));
     }
 
     #[test]

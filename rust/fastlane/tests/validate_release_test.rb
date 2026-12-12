@@ -207,5 +207,30 @@ rescue UserError => e
   fail("T13 草稿版本被誤擋", [e.message])
 end
 
+# Exercise the actual lane with the first network operation stubbed out.
+def assert_no_other_version_in_review!(*) = raise("Unexpected ASC call")
+def system(*args)
+  raise "Unexpected command" unless args == ["python3", "-B", File.expand_path("../../scripts/prepare_release.py", __dir__), "verify"]
+
+  $verified_candidate
+end
+
+Object.send(:remove_const, :PKG_PATH)
+PKG_PATH = File.join(STORE_DIR, "lailaisay.pkg")
+$verified_candidate = false
+begin
+  LANES.fetch(:release).call
+  fail("T14 缺少三版檔案時未中止")
+rescue UserError => e
+  e.message.include?("三版") ? pass("T14 三版驗證失敗，連線到商店前即中止") : fail("T14 錯誤訊息", [e.message])
+end
+$verified_candidate = true
+begin
+  verify_three_channels!
+  pass("T15 三版檔案通過驗證")
+rescue UserError => e
+  fail("T15 誤擋已驗證的三版檔案", [e.message])
+end
+
 puts "\n#{$checks - $failures}/#{$checks} passed"
 exit($failures.zero? ? 0 : 1)

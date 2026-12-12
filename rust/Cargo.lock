@@ -2450,7 +2450,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "lailaisay-app"
-version = "1.4.1"
+version = "1.5.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -2465,6 +2465,7 @@ dependencies = [
  "objc",
  "rfd",
  "serde_json",
+ "sha2",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -2474,7 +2475,7 @@ dependencies = [
 
 [[package]]
 name = "lailaisay-cli"
-version = "1.4.1"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2492,7 +2493,7 @@ dependencies = [
 
 [[package]]
 name = "lailaisay-core"
-version = "1.4.1"
+version = "1.5.0"
 dependencies = [
  "dirs 5.0.1",
  "fancy-regex",
@@ -2507,7 +2508,7 @@ dependencies = [
 
 [[package]]
 name = "lailaisay-enhance"
-version = "1.4.1"
+version = "1.5.0"
 dependencies = [
  "lailaisay-core",
  "regex",
@@ -2520,7 +2521,7 @@ dependencies = [
 
 [[package]]
 name = "lailaisay-input"
-version = "1.4.1"
+version = "1.5.0"
 dependencies = [
  "block",
  "lailaisay-core",
@@ -2530,7 +2531,7 @@ dependencies = [
 
 [[package]]
 name = "lailaisay-paste"
-version = "1.4.1"
+version = "1.5.0"
 dependencies = [
  "arboard",
  "lailaisay-core",
@@ -2539,7 +2540,7 @@ dependencies = [
 
 [[package]]
 name = "lailaisay-stt"
-version = "1.4.1"
+version = "1.5.0"
 dependencies = [
  "ash",
  "cpal",

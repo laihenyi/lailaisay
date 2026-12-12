@@ -44,8 +44,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libxkbcommon-dev libgl1-mesa-dev libegl1-mesa-dev
+      - name: Test three-channel release checks
+        run: python3 -B -m unittest discover -s scripts/tests -p 'test_*.py'
       - name: Test workspace
-        run: cargo test --workspace --features lailaisay-stt/process-whisper
+        run: cargo test --locked --workspace --features lailaisay-stt/process-whisper
       - name: Test App Store (sandbox) paste variant
         run: cargo test -p lailaisay-paste --lib --features appstore
       - name: CLI fixture proof
@@ -103,9 +105,18 @@ jobs:
             exit 1
           fi
           ./scripts/package-macos-app.sh --layout-only --app-store
+          cmp macos/Info.plist dist/lailaisay.app/Contents/Info.plist
           ./scripts/package-macos-app.sh --layout-only
           test -f dist/lailaisay.app/Contents/Info.plist
-          grep -q 'com.yikai.lailaisay' dist/lailaisay.app/Contents/Info.plist
+          python3 - <<'PY'
+          import plistlib
+          from pathlib import Path
+          release = plistlib.loads(Path("macos/Info.plist").read_bytes())
+          preview = plistlib.loads(Path("dist/lailaisay.app/Contents/Info.plist").read_bytes())
+          assert release["CFBundleIdentifier"] == "com.yikai.lailaisay"
+          assert preview == dict(release, CFBundleIdentifier="com.yikai.lailaisay.preview",
+                                 CFBundleDisplayName="lailaisay 測試版", CFBundleName="lailaisay 測試版")
+          PY
           ! grep -q 'xyz.2qs.Tok' dist/lailaisay.app/Contents/Info.plist
           grep -q LSUIElement dist/lailaisay.app/Contents/Info.plist
           grep -q CFBundleIconFile dist/lailaisay.app/Contents/Info.plist
@@ -135,10 +146,10 @@ jobs:
           rustc -vV | grep -q 'host: aarch64-apple-darwin'
           xcrun --find clang
       - name: Test macOS application, input and paste
-        run: cargo test --locked -p lailaisay-app -p lailaisay-input -p lailaisay-paste --features lailaisay-app/mic,lailaisay-app/whisper --lib
+        run: cargo test --locked -p lailaisay-app -p lailaisay-input -p lailaisay-paste -p lailaisay-stt --features lailaisay-app/mic,lailaisay-app/whisper,lailaisay-app/qwen --lib
       - name: Test and check the Mac App Store (sandbox) variant
         run: |
-          cargo test --locked -p lailaisay-app -p lailaisay-input -p lailaisay-paste --features lailaisay-app/appstore --lib
+          cargo test --locked -p lailaisay-app -p lailaisay-input -p lailaisay-paste --features lailaisay-app/mic,lailaisay-app/whisper,lailaisay-app/appstore,lailaisay-app/qwen --lib
           cargo check --locked -p lailaisay-app --features mic,whisper,appstore,qwen
       - name: Build release app with microphone, Whisper and Qwen3-ASR
         run: cargo build --locked --release -p lailaisay-app --features mic,whisper,qwen
@@ -147,6 +158,12 @@ jobs:
           ./scripts/package-macos-app.sh --skip-build --zip
           test "$(lipo -archs dist/lailaisay.app/Contents/MacOS/lailaisay-app)" = arm64
           codesign --verify --deep --strict --verbose=2 dist/lailaisay.app
+          codesign -dv dist/lailaisay.app 2>&1 | grep -Fx 'Identifier=com.yikai.lailaisay.preview'
+          if ./scripts/notarize-macos.sh > "$RUNNER_TEMP/preview-check.log" 2>&1; then
+            echo "Unexpectedly accepted a preview for notarization" >&2
+            exit 1
+          fi
+          grep -F 'Expected release bundle id' "$RUNNER_TEMP/preview-check.log"
           test -s dist/lailaisay.app/Contents/Resources/AppIcon.icns
           test -s dist/lailaisay.app/Contents/Resources/FONT-LICENSE.txt
           ls dist/lailaisay.app/Contents/Frameworks/libtranscribe.*.dylib
@@ -189,6 +206,7 @@ jobs:
             test "$(printf '%s\n13.0\n' "$minos" | sort -V | tail -1)" = "13.0" || { echo "$f minos $minos > 13.0" >&2; exit 1; }
           done
           codesign --verify --deep --strict --verbose=2 $app
+          codesign -dv "$app" 2>&1 | grep -Fx 'Identifier=com.yikai.lailaisay.preview'
           dist/lailaisay.app/Contents/MacOS/lailaisay-app --once > "$RUNNER_TEMP/lailaisay-universal-smoke.txt"
           grep -q '去台南。' "$RUNNER_TEMP/lailaisay-universal-smoke.txt"
       - name: Upload macOS universal app
@@ -314,11 +332,18 @@ jobs:
           if (-not (Test-Path dist\windows\lailaisay\lailaisay-app.exe)) { throw "missing lailaisay-app.exe" }
           if (-not (Test-Path dist\windows\lailaisay\README.txt)) { throw "missing README.txt" }
           if (-not (Test-Path dist\windows\lailaisay-windows.zip)) { throw "missing zip" }
+          $info = Get-Content dist/windows/lailaisay/build-info.json -Raw | ConvertFrom-Json
+          $expected = & ./scripts/package-windows-installer.ps1 -VersionOnly
+          if ($info.version -ne $expected -or $info.commit -ne $env:GITHUB_SHA) { throw "Portable build identity mismatch" }
+          $hash = (Get-FileHash dist/windows/lailaisay-windows.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ((Get-Content dist/windows/lailaisay-windows.zip.sha256 -Raw).Trim() -cne "$hash  lailaisay-windows.zip") { throw "Portable checksum mismatch" }
       - name: Upload Windows portable app
         uses: actions/upload-artifact@v4
         with:
           name: lailaisay-Windows-x64-${{ github.sha }}
-          path: rust/dist/windows/lailaisay-windows.zip
+          path: |
+            rust/dist/windows/lailaisay-windows.zip
+            rust/dist/windows/lailaisay-windows.zip.sha256
           if-no-files-found: error
           retention-days: 14
       - name: Build Windows installer

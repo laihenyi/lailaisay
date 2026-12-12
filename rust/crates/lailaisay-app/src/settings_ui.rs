@@ -20,8 +20,9 @@ mod onboarding_ui;
 pub use onboarding_ui::{OnboardingAction, OnboardingView};
 
 use crate::models::{
-    catalog_by_id, catalog_dest, catalog_is_downloaded, friendly_model_label, list_usable_models,
-    resolve_whisper_model, CatalogEntry, FoundModel,
+    catalog_dest, catalog_is_downloaded, friendly_model_label, list_usable_models,
+    resolve_whisper_model, usable_model_file, visible_catalog, CatalogEntry, FoundModel,
+    COHERE_NANO_Q8, COHERE_Q8,
 };
 use crate::theme::{
     self, BORDER, DANGER, FG, GLASS_EDGE, GLASS_FILL, GLASS_FILL_DEEP, GLASS_HIGHLIGHT,
@@ -50,11 +51,12 @@ const TRAFFIC_LIGHT_HIT: f32 = 16.0;
 const SETTINGS_STATUS_H: f32 = 44.0;
 /// Footer `exact_height` when `save_message` is empty.
 const SETTINGS_FOOTER_H: f32 = 82.0;
+const NANO_MODE_NOTE: &str = "極速模式使用 Nano Q8，辨識較快，但可能多一些錯字。";
 
 pub struct SettingsView<'a> {
     pub live_status: &'a str,
     pub stt_note: &'a str,
-    /// Why the selected Qwen3-ASR model fell back to Whisper (empty when fine).
+    /// Why the selected GGUF model fell back to Whisper (empty when fine).
     pub stt_warning: &'a str,
     pub last_llm: Option<&'a str>,
     /// Pre-LLM local pipeline text (STT + filters). Session-only.
@@ -486,7 +488,7 @@ impl SettingsForm {
                 .any(|m| m.path.to_string_lossy() == self.selected_model)
         {
             let extra = PathBuf::from(&self.selected_model);
-            if extra.is_file() {
+            if usable_model_file(&extra) {
                 self.local_models.push(FoundModel {
                     path: extra,
                     source: crate::models::ModelSource::Local,
@@ -496,7 +498,18 @@ impl SettingsForm {
     }
 
     pub fn catalog_entry(&self) -> Option<&'static CatalogEntry> {
-        catalog_by_id(&self.selected_catalog_id)
+        visible_catalog().find(|e| e.id == self.selected_catalog_id)
+    }
+
+    /// A later manual choice takes precedence over a background download.
+    pub(crate) fn select_download(&mut self, selected_at_start: &str, path: &Path) -> bool {
+        self.refresh_models();
+        if self.selected_model != selected_at_start {
+            self.download_message = "下載完成，已保留你剛選擇的模型。".into();
+            return false;
+        }
+        self.selected_model = path.to_string_lossy().into_owned();
+        true
     }
 
     pub fn load_dictionary(&mut self, dict: &CustomWordDictionary) {
@@ -679,13 +692,76 @@ impl SettingsForm {
         FormAction::None
     }
 
-    fn show_whisper(&mut self, ui: &mut Ui, stt_note: &str, stt_warning: &str) -> FormAction {
+    /// These shortcuts edit the same model path as the dropdown. There is no
+    /// separate mode flag to drift out of sync with the saved model.
+    fn show_cohere_modes(&mut self, ui: &mut Ui) -> FormAction {
+        if !lailaisay_stt::transcribe_cpp_supported() {
+            return FormAction::None;
+        }
         let mut action = FormAction::None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("Cohere 2.0").size(14.0).color(FG));
+            for (entry, title) in [(&COHERE_Q8, "準確模式"), (&COHERE_NANO_Q8, "極速模式")]
+            {
+                let selected_path = Path::new(&self.selected_model);
+                let local = self
+                    .local_models
+                    .iter()
+                    .filter(|model| {
+                        model
+                            .path
+                            .file_name()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(entry.filename))
+                    })
+                    .min_by_key(|m| {
+                        (
+                            m.path != selected_path,
+                            m.source != crate::models::ModelSource::Local,
+                        )
+                    });
+                let selected = local.is_some()
+                    && selected_path
+                        .file_name()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(entry.filename));
+                let label = if local.is_some() {
+                    title.to_string()
+                } else {
+                    format!("下載{title}（{}）", entry.size_hint)
+                };
+                let response = ui.add_enabled(
+                    !self.downloading,
+                    egui::Button::new(label)
+                        .selected(selected)
+                        .min_size(Vec2::new(0.0, ROW_H)),
+                );
+                let _ = ui.interact(
+                    response.rect,
+                    Id::new(("cohere_mode", entry.id)),
+                    Sense::hover(),
+                );
+                if response.on_hover_text(entry.label).clicked() {
+                    self.selected_catalog_id = entry.id.into();
+                    if let Some(model) = local {
+                        self.selected_model = model.path.to_string_lossy().into_owned();
+                        self.download_message.clear();
+                    } else {
+                        action = FormAction::DownloadCatalog;
+                    }
+                }
+            }
+        });
+        note(ui, NANO_MODE_NOTE);
+        ui.add_space(8.0);
+        action
+    }
+
+    fn show_whisper(&mut self, ui: &mut Ui, stt_note: &str, stt_warning: &str) -> FormAction {
         pane_heading(
             ui,
             "語音模型",
             "語音在本機辨識。選擇模型後儲存，背景載入完成即可使用。",
         );
+        let mut action = self.show_cohere_modes(ui);
 
         ui.label(egui::RichText::new("使用模型").size(14.0).color(FG));
         let selected_text = if self.selected_model.is_empty() {
@@ -744,8 +820,8 @@ impl SettingsForm {
             .catalog_entry()
             .map(catalog_row_label)
             .unwrap_or_else(|| self.selected_catalog_id.clone());
-        show_pane_combo(ui, "catalog_model", catalog_text, 300.0, |ui| {
-            for entry in crate::models::visible_catalog() {
+        show_pane_combo(ui, "catalog_model", catalog_text, 460.0, |ui| {
+            for entry in visible_catalog() {
                 if ui
                     .selectable_label(
                         self.selected_catalog_id == entry.id,
@@ -763,8 +839,7 @@ impl SettingsForm {
                 self.download_message =
                     format!("已重新整理，找到 {} 個可用模型", self.local_models.len());
             }
-            let download_enabled =
-                !self.downloading && catalog_by_id(&self.selected_catalog_id).is_some();
+            let download_enabled = !self.downloading && self.catalog_entry().is_some();
             let dest_hint = self
                 .catalog_entry()
                 .map(|e| tilde_home_path(&catalog_dest(e)))
@@ -1008,6 +1083,10 @@ impl SettingsForm {
         pane_heading(ui, "系統權限", "查看錄音、快捷鍵與貼上功能需要的系統權限。");
         if cfg!(target_os = "macos") {
             note(ui, PERMISSIONS_NOTE_MACOS);
+            #[cfg(target_os = "macos")]
+            if let Some(hint) = crate::macos_runtime::permission_app_hint() {
+                note(ui, hint);
+            }
         } else {
             note(ui, PERMISSIONS_NOTE_OTHER);
         }
@@ -3451,6 +3530,91 @@ mod tests {
                 modifiers: egui::Modifiers::default(),
             },
         ]
+    }
+
+    #[test]
+    fn nano_download_respects_a_later_manual_choice() {
+        let mut form = SettingsForm::from_settings(&LailaisaySettings::default());
+        let full = COHERE_Q8.filename;
+        let nano = Path::new(COHERE_NANO_Q8.filename);
+        form.selected_model = full.into();
+        form.mark_clean();
+        assert!(form.select_download(full, nano));
+        assert_eq!(form.selected_model, COHERE_NANO_Q8.filename);
+        assert!(form.is_dirty());
+
+        form.selected_model = "ggml-large-v3-turbo.bin".into();
+        assert!(!form.select_download(full, nano));
+        assert_eq!(form.selected_model, "ggml-large-v3-turbo.bin");
+    }
+
+    #[test]
+    fn nano_mode_downloads_only_when_missing_and_switches_both_ways() {
+        let ctx = egui::Context::default();
+        theme::apply_visuals(&ctx);
+        let size = Vec2::from(SETTINGS_MIN_SIZE);
+        let mut settings = LailaisaySettings::default();
+        let local = |entry: &CatalogEntry| FoundModel {
+            path: Path::new("/models").join(entry.filename),
+            source: crate::models::ModelSource::Local,
+        };
+        let full = local(&COHERE_Q8);
+        let nano = local(&COHERE_NANO_Q8);
+        let full_path = full.path.to_string_lossy().into_owned();
+        settings.selected_whisper_model = Some(full_path.clone());
+        let mut form = SettingsForm::from_settings(&settings);
+        form.pane = SettingsSection::Whisper;
+        form.local_models = vec![full];
+        let click = |form: &mut SettingsForm, entry: &CatalogEntry| {
+            // egui hit-tests the previous frame. The button shrinks after download.
+            run_settings(&ctx, form, size, vec![]);
+            run_settings(&ctx, form, size, vec![]);
+            let button = ctx.read_response(Id::new(("cohere_mode", entry.id)))?;
+            assert_rect_inside(button.rect, Rect::from_min_size(Pos2::ZERO, size));
+            let events = click_events(button.rect.center());
+            let mut action = FormAction::None;
+            let _ = ctx.run(settings_harness_input(size, events), |ctx| {
+                action = form.show_window(
+                    ctx,
+                    &SettingsView {
+                        live_status: "idle",
+                        stt_note: "",
+                        stt_warning: "",
+                        last_llm: None,
+                        last_raw: "",
+                        last_final: "",
+                    },
+                );
+            });
+            Some(action)
+        };
+        if !lailaisay_stt::transcribe_cpp_supported() {
+            assert_eq!(click(&mut form, &COHERE_NANO_Q8), None);
+            return;
+        }
+        assert_eq!(
+            click(&mut form, &COHERE_NANO_Q8),
+            Some(FormAction::DownloadCatalog)
+        );
+        assert_eq!(form.selected_catalog_id, COHERE_NANO_Q8.id);
+        assert_eq!(form.selected_model, full_path);
+        assert!(!form.is_dirty());
+        form.downloading = true;
+        assert_eq!(click(&mut form, &COHERE_NANO_Q8), Some(FormAction::None));
+        form.downloading = false;
+        form.local_models.push(nano.clone());
+        assert_eq!(click(&mut form, &COHERE_NANO_Q8), Some(FormAction::None));
+        assert_eq!(Path::new(&form.selected_model), nano.path);
+        assert!(form.is_dirty());
+        form.apply_to(&mut settings);
+        assert_eq!(
+            settings.selected_whisper_model.as_deref(),
+            nano.path.to_str()
+        );
+        assert_eq!(click(&mut form, &COHERE_Q8), Some(FormAction::None));
+        assert_eq!(form.selected_model, full_path);
+        form.apply_to(&mut settings);
+        assert_eq!(settings.selected_whisper_model, Some(full_path));
     }
 
     #[test]

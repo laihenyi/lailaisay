@@ -123,7 +123,7 @@ Override with `TOK_CONFIG` / `TOK_MODELS_DIR` as on other OS.
 - `cargo build -p lailaisay-cli` (default features — **no** `whisper` / `mic`)
 - `scripts/build-windows.ps1` (host + three isolated Whisper workers)
 - Verify CPU instruction flags and run actual small-model inference
-- `scripts/package-windows.ps1 -SkipBuild` (portable folder + zip)
+- `scripts/package-windows.ps1 -SkipBuild -Zip` (portable folder, ZIP and SHA-256 checksum)
 - `tok process --text "去台南。"`
 
 CI builds the full Whisper package and checks a real 11-second audio fixture.
@@ -149,16 +149,40 @@ Build after the full portable package:
 
 ```powershell
 ./scripts/package-windows-installer.ps1
-# Optional explicit release version (four numeric parts):
-./scripts/package-windows-installer.ps1 -Version 1.3.0.130
+# Optional installer-only override for a test build
+./scripts/package-windows-installer.ps1 -Version 1.5.0.130
 ```
 
-The default installer version uses the workspace version and GitHub run number
-(`1.3.0.<run>`; local builds use `1.3.0.0`). The Traditional Chinese translation is pinned in `windows/Languages`.
+Both packages use the workspace version in `Cargo.toml` followed by `GITHUB_RUN_NUMBER`.
+For example, workspace version `1.5.0` and run `130` produce `1.5.0.130`.
+Local builds without a run number use `0` as the fourth component.
+The ZIP contains `lailaisay/build-info.json` with `version` and `commit` (`GITHUB_SHA`, or
+`null` when unset). The installer adds `runtimeSourceVersion` to its copy of that file.
+Use the default version for releases so both packages match.
+
+The Traditional Chinese translation is pinned in `windows/Languages`.
 The build requires Inno Setup 6.5+ and the Visual C++ redistributable directory from the build tools. Outputs are
 under `dist/windows/installer`, with a SHA-256 sidecar. The current packaging
 does not perform Authenticode signing; code-signing requires a publisher
 certificate/service configured separately.
+
+### Verify the Windows packages
+
+Each release file has an adjacent `.sha256` file. From `rust/`, check the portable
+ZIP and the installer built in the same run before distributing either file.
+
+```powershell
+$version = ./scripts/package-windows-installer.ps1 -VersionOnly
+foreach ($file in @('dist/windows/lailaisay-windows.zip', "dist/windows/installer/lailaisay-Setup-$version-x64.exe")) {
+    $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ((Get-Content -LiteralPath "$file.sha256" -Raw).TrimEnd() -cne "$hash  $(Split-Path -Leaf $file)") {
+        throw "Checksum mismatch for $file"
+    }
+}
+```
+
+For downloaded CI artifacts, set `$version` to the four-part version in the installer
+filename. Confirm that the ZIP's `build-info.json` matches that version and the release commit.
 
 CI tests fresh install, upgrade from an older version, running-app protection,
 Start menu/desktop shortcuts, actual small-model inference from a path containing

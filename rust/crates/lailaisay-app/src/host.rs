@@ -141,7 +141,10 @@ enum Fire {
 
 enum DownloadMsg {
     Progress(crate::models::DownloadProgress),
-    Done(Result<std::path::PathBuf, String>),
+    Done {
+        selected_at_start: String,
+        result: Result<std::path::PathBuf, String>,
+    },
 }
 
 pub struct RuntimeOpts {
@@ -169,10 +172,9 @@ pub fn run() -> Result<()> {
 pub fn run_with(mut opts: RuntimeOpts) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        eprintln!(
-            "lailaisay menu-bar (Rust). Bundle id: {}",
-            lailaisay_core::MACOS_BUNDLE_ID
-        );
+        if let Some(hint) = crate::macos_runtime::permission_app_hint() {
+            eprintln!("[lailaisay-app] {hint}");
+        }
         #[cfg(not(feature = "appstore"))]
         {
             eprintln!("{ACCESSIBILITY_HELP}");
@@ -435,9 +437,13 @@ impl LailaisayHost {
         ctx: &egui::Context,
         pane: Option<crate::settings_ui::SettingsSection>,
     ) {
-        if let Ok(g) = self.shared.lock() {
-            self.form = SettingsForm::from_settings(&g.settings);
-            self.form.load_dictionary(&g.dictionary);
+        // Hiding the window does not stop the worker. Keep its progress and
+        // selection so reopening cannot start a second write to the same file.
+        if !self.form.downloading {
+            if let Ok(g) = self.shared.lock() {
+                self.form = SettingsForm::from_settings(&g.settings);
+                self.form.load_dictionary(&g.dictionary);
+            }
         }
         if let Some(p) = pane {
             self.form.pane = p;
@@ -855,8 +861,7 @@ impl LailaisayHost {
                 }
                 if model_changed {
                     let _ = self.work_tx.send(Work::ReloadModel);
-                    self.form.download_message =
-                        "Model will load in the background (resident after first load).".into();
+                    self.form.download_message = "正在背景載入所選模型，完成後即可使用。".into();
                 }
                 // Dictionary SaveDictionary / PromoteLast do not call this.
                 self.form.mark_clean();
@@ -872,22 +877,26 @@ impl LailaisayHost {
         if self.form.downloading {
             return;
         }
-        let id = self.form.selected_catalog_id.clone();
+        let Some(entry) = self.form.catalog_entry() else {
+            return;
+        };
+        let selected_at_start = self.form.selected_model.clone();
         self.form.downloading = true;
-        let label = crate::models::catalog_by_id(&id)
-            .map_or_else(|| id.clone(), |entry| entry.label.to_string());
-        self.form.download_message = format!("正在下載 {label}…");
+        self.form.download_message = format!("正在下載 {}…", entry.label);
         self.form.download_progress = None;
         let tx = self.download_tx.clone();
         let waker = self.ui_waker.clone();
         thread::spawn(move || {
-            let result = download_catalog_model_with(&id, |progress| {
+            let result = download_catalog_model_with(entry.id, |progress| {
                 let _ = tx.send(DownloadMsg::Progress(progress));
                 if let Some(ref w) = waker {
                     w();
                 }
             });
-            let _ = tx.send(DownloadMsg::Done(result));
+            let _ = tx.send(DownloadMsg::Done {
+                selected_at_start,
+                result,
+            });
             if let Some(ref w) = waker {
                 w();
             }
@@ -902,9 +911,12 @@ impl LailaisayHost {
                 Ok(DownloadMsg::Progress(progress)) => {
                     self.form.download_progress = Some(progress);
                 }
-                Ok(DownloadMsg::Done(result)) => {
+                Ok(DownloadMsg::Done {
+                    selected_at_start,
+                    result,
+                }) => {
                     self.form.download_progress = None;
-                    self.finish_download(result);
+                    self.finish_download(&selected_at_start, result);
                     return;
                 }
                 Err(_) => return,
@@ -912,20 +924,32 @@ impl LailaisayHost {
         }
     }
 
-    fn finish_download(&mut self, result: Result<std::path::PathBuf, String>) {
+    fn finish_download(
+        &mut self,
+        selected_at_start: &str,
+        result: Result<std::path::PathBuf, String>,
+    ) {
         self.form.downloading = false;
         match result {
             Ok(path) => {
                 // With no usable model loaded, activate the download right
                 // away so the next hold-to-talk works without a separate
                 // 儲存設定 step. Never auto-save other pending edits.
-                let activate = !self.form.is_dirty() && {
+                let clean = !self.form.is_dirty();
+                if !self.form.select_download(selected_at_start, &path) {
+                    return;
+                }
+                let (activate, retry) = {
                     let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-                    g.stt_is_placeholder()
+                    (
+                        clean && g.stt_is_placeholder(),
+                        g.needs_reload_after_download(&path),
+                    )
                 };
-                self.form.selected_model = path.to_string_lossy().into_owned();
-                self.form.refresh_models();
-                if activate {
+                if retry {
+                    let _ = self.work_tx.send(Work::ReloadModel);
+                    self.form.download_message = "下載完成，正在重新載入所選模型。".into();
+                } else if activate {
                     self.save_settings();
                     self.form.download_message = format!(
                         "已下載並啟用 {}，背景載入完成後即可按住說話。",
@@ -971,7 +995,7 @@ impl LailaisayHost {
         self.onboarding_done_screen = false;
         self.trial_baseline = None;
         self.reminder = false;
-        if self.onboarding_active {
+        if self.onboarding_active && !self.form.downloading {
             self.form.selected_catalog_id = onboarding::recommended_model_id().to_string();
         }
     }
@@ -2072,6 +2096,35 @@ mod tests {
     use lailaisay_core::{
         HotKey, HotKeyOutput, HotKeyState, Key, LailaisaySettings, Modifier, Modifiers,
     };
+
+    #[test]
+    fn nano_download_survives_reopening_settings_from_tray() {
+        use crate::models::{DownloadProgress, COHERE_NANO_Q8};
+        let settings = LailaisaySettings::default();
+        let opts = runtime_opts_from_settings(&settings, false, true);
+        let form = SettingsForm::from_settings(&settings);
+        let state = SharedState::from_context(crate::pipeline::AppContext {
+            settings,
+            dictionary: Default::default(),
+            glossary: Default::default(),
+            paste_target: None,
+        });
+        let (tx, _rx) = mpsc::channel();
+        let mut host = LailaisayHost::new(opts, Arc::new(Mutex::new(state)), tx, form);
+        let progress = DownloadProgress {
+            done: 123,
+            total: Some(COHERE_NANO_Q8.min_bytes),
+        };
+        host.form.selected_catalog_id = COHERE_NANO_Q8.id.into();
+        host.form.downloading = true;
+        host.form.download_progress = Some(progress);
+        let ctx = egui::Context::default();
+        host.hide_settings_to_tray(&ctx);
+        host.open_settings(&ctx);
+        assert!(host.form.downloading);
+        assert_eq!(host.form.selected_catalog_id, COHERE_NANO_Q8.id);
+        assert_eq!(host.form.download_progress, Some(progress));
+    }
 
     #[test]
     fn collected_tap_events_apply_without_overlapping_borrows() {

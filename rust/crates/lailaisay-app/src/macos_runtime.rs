@@ -151,6 +151,25 @@ fn bundle_of(exe: &std::path::Path) -> Option<std::path::PathBuf> {
         .map(|p| p.to_path_buf())
 }
 
+/// Show which copy to grant when both a preview and a release are installed.
+pub(crate) fn permission_app_hint() -> Option<&'static str> {
+    use objc::runtime::Object;
+    use objc::{class, msg_send, sel, sel_impl};
+    static HINT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HINT.get_or_init(|| {
+        let path = bundle_of(&std::env::current_exe().ok()?)?;
+        let path = crate::settings_ui::tilde_home_path(&path);
+        let name = unsafe {
+            let bundle: *mut Object = msg_send![class!(NSBundle), mainBundle];
+            let key = nsstring("CFBundleDisplayName");
+            let value: *mut Object = msg_send![bundle, objectForInfoDictionaryKey: key];
+            nsstring_to_rust(value)?
+        };
+        Some(format!("請為「{name}」授權（{path}）。"))
+    })
+    .as_deref()
+}
+
 /// Start a second instance (`open -n` inside a bundle, the plain binary under
 /// `cargo run`). The caller quits the current process afterwards.
 pub fn relaunch_app() -> std::io::Result<()> {
