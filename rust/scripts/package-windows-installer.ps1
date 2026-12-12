@@ -23,10 +23,19 @@ if ($Version -notmatch '^\d+\.\d+\.\d+\.\d+$' -or
 }
 # The portable packager uses this same version before any installer tools or payload are needed.
 if ($VersionOnly) { return $Version }
+. (Join-Path $PSScriptRoot 'windows-speech-payload.ps1')
 if (-not $PayloadDir) { $PayloadDir = Join-Path $root 'dist/windows/lailaisay' }
-$PayloadDir = (Resolve-Path $PayloadDir).Path
-foreach ($file in @('lailaisay-app.exe', 'lailaisay-whisper-cpu.exe', 'lailaisay-whisper-avx2.exe', 'lailaisay-whisper-vulkan.exe', 'lailaisay-diagnostics.cmd', 'FONT-LICENSE.txt', 'LICENSE')) {
-    if (-not (Test-Path (Join-Path $PayloadDir $file))) { throw "Incomplete payload: $file" }
+$PayloadDir = (Resolve-Path -LiteralPath $PayloadDir).Path
+foreach ($file in ($speechPayload + @('lailaisay-app.exe', 'lailaisay-diagnostics.cmd', 'FONT-LICENSE.txt', 'LICENSE'))) {
+    $path = Join-Path $PayloadDir $file
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or
+        ($Version -ne '0.0.0.0' -and (Get-Item -LiteralPath $path).Length -eq 0)) {
+        throw "Incomplete payload: $file"
+    }
+}
+# The zero-version CI fixture only exercises Inno Setup's file layout.
+if ($Version -ne '0.0.0.0' -and -not (Test-BundledWhisperModel (Join-Path $PayloadDir $bundledWhisperModel))) {
+    throw "Bad size or SHA-256 for $bundledWhisperModel"
 }
 if (-not $IsccPath) {
     $IsccPath = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'

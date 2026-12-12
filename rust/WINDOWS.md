@@ -2,8 +2,10 @@
 
 Settings / core / enhance / CLI, plus a live **press-and-hold hotkey**
 (`WH_KEYBOARD_LL`), **SendInput** paste, and a **notification-area tray**
-(開啟設定 / 結束 lailaisay). Complete builds automatically try Vulkan GPU inference,
-then a runtime-compatible CPU worker. Minimal builds may omit Whisper.
+(開啟設定 / 結束 lailaisay). Complete builds support Cohere Transcribe 2.0 Q8
+(準確模式), Nano Q8 (極速模式) and local Whisper (Whisper 備援).
+The two Cohere downloads are optional. The bundled multilingual Whisper Tiny
+Q5_1 model lets the user get started offline.
 
 No API keys.
 
@@ -43,7 +45,7 @@ Override with `TOK_CONFIG` / `TOK_MODELS_DIR` as on other OS.
 
 ## Run on a Windows machine (tray + hold-to-talk)
 
-1. **Build the host** (mic + local Whisper when you want the full path):
+1. **Build the host and five isolated workers** (microphone, Cohere and Whisper):
 
    ```powershell
    cd rust
@@ -63,7 +65,7 @@ Override with `TOK_CONFIG` / `TOK_MODELS_DIR` as on other OS.
 
    ```powershell
    cd rust
-   powershell -File scripts/package-windows.ps1 -Features mic,whisper -Zip
+   powershell -File scripts/package-windows.ps1 -Zip
    # → rust\dist\windows\lailaisay\lailaisay-app.exe
    # → rust\dist\windows\lailaisay-windows.zip
    .\dist\windows\lailaisay\lailaisay-app.exe
@@ -121,13 +123,19 @@ Override with `TOK_CONFIG` / `TOK_MODELS_DIR` as on other OS.
 - `cargo test -p lailaisay-paste --lib` (chord builders; SendInput ok-or-fallback)
 - `cargo test -p lailaisay-app --lib` (hide-to-tray rules, tray labels)
 - `cargo build -p lailaisay-cli` (default features — **no** `whisper` / `mic`)
-- `scripts/build-windows.ps1` (host + three isolated Whisper workers)
-- Verify CPU instruction flags and run actual small-model inference
+- `cargo test --locked -p lailaisay-app --lib --features windows-cohere` (Windows model availability and selection)
+- `scripts/build-windows.ps1` (host, two Cohere workers and three Whisper workers)
+- Verify CPU instruction flags and run actual Whisper Small inference
 - `scripts/package-windows.ps1 -SkipBuild -Zip` (portable folder, ZIP and SHA-256 checksum)
 - `tok process --text "去台南。"`
 
-CI builds the full Whisper package and checks a real 11-second audio fixture.
-Hosted Windows runners verify CPU fallback; physical GPU inference still requires GPU hardware.
+The ignored `windows_cohere_download` integration test calls the production
+downloader on a disposable Windows runner. Both pinned Q8 weights are verified
+and stay in the runner's temporary folder. `scripts/test_windows_cohere.py`
+requires the correct engine to transcribe an 11-second English fixture in both
+packages. A damaged Q8 file must trigger Whisper. The portable test additionally
+checks that a local Whisper model takes priority and that corrupt local weights
+still reach the bundled model. Physical GPU inference requires separate hardware.
 
 ## Standard installer
 
@@ -195,9 +203,22 @@ Auto-start and automated online updates are not configured by this installer.
 Apple Silicon macOS paths: [MAC_SMOKE.md](MAC_SMOKE.md) and
 [README.md](README.md).
 
-## 自動選擇 Whisper 裝置
+## 準確模式、極速模式與 Whisper 備援
 
-Windows 完整套件包含 `lailaisay-app.exe` 和三個常駐辨識 worker：
+第一次設定預設推薦「準確模式」（Cohere Transcribe 2.0 Q8，約 2.4 GB）。
+「極速模式」（Nano Q8，約 528 MB）較省空間，辨識人名和專有名詞時可能多一些錯字。
+在「開啟設定 → 語音模型」下載、選取並儲存。兩個模型可同時保留，切換時只載入選定的模型。
+
+安裝版與免安裝版都附有 [多語言 Whisper Tiny Q5_1](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-tiny-q5_1.bin)
+（約 32 MB，授權見 `WHISPER-LICENSE.txt`）。第一次設定可按「使用內建 Whisper 備援（免下載）」，
+日後亦可在「語音模型」改選「Whisper 備援」。升級保留原本的模型選擇。
+
+主程式 `lailaisay-app.exe` 依需要啟動下列辨識程序。同一時間只保留成功的程序。
+
+- `lailaisay-cohere-vulkan.exe` 使用 Vulkan 執行選定的完整或 Nano Q8 模型。
+- `lailaisay-cohere-cpu.exe` 在 GPU 無法使用時，以 CPU 重試相同的 Cohere 模型。
+  兩者都失敗時，程式先試本機已有的 Whisper，再試套件內的 `ggml-tiny-q5_1.bin`。
+  備援不覆寫使用者偏好。靜音回傳空白會正常結束，不會重送。
 
 - `lailaisay-whisper-vulkan.exe`：首次辨識列舉 Vulkan 裝置，優先選獨立 GPU，
   其次整合 GPU；同類型選本機記憶體較大的裝置。忽略軟體 Vulkan CPU 裝置。
@@ -220,6 +241,9 @@ GPU 初始化上限 120 秒、每次辨識上限 120 秒；CPU 每次辨識上�
 建置機需要 Vulkan SDK（提供標頭、連結庫及 shader 編譯器），執行
 `scripts/build-windows.ps1` 後再以 `scripts/package-windows.ps1 -SkipBuild -Zip`
 打包。各 worker 使用獨立 Cargo target 目錄，避免 CMake 的 CPU 指令設定混用。
+主程式採用 `mic,whisper,windows-cohere`。兩個 Cohere 程序各自以
+`cohere-worker`、`cohere-vulkan` 建置，讓 transcribe.cpp 和 whisper.cpp
+各自使用自己的 ggml。請勿在同一個 Windows 執行檔同時靜態連結這兩個函式庫。
 
 ## Product rename compatibility
 

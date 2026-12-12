@@ -183,7 +183,34 @@ pub fn whisper_vocabulary(ctx: &AppContext) -> Vec<String> {
 }
 
 pub fn open_stt(model: Option<&std::path::Path>) -> Result<Box<dyn Transcriber>> {
-    Ok(open_auto(model, None)?)
+    open_auto_stt(model, None)
+}
+
+/// The tray and the packaged --once smoke test must take the same Windows route.
+/// Keep the user's preferred path unchanged when a backup is needed.
+pub fn open_auto_stt(model: Option<&Path>, sidecar: Option<&Path>) -> Result<Box<dyn Transcriber>> {
+    #[cfg(all(windows, feature = "windows-cohere"))]
+    {
+        let from_env = std::env::var_os("TOK_WHISPER_MODEL").map(PathBuf::from);
+        use lailaisay_stt::process_whisper::ProcessTranscriber;
+        if let Some(path) = model.or(from_env.as_deref()) {
+            let bundled = crate::models::bundled_whisper_model();
+            if lailaisay_stt::is_cohere_transcribe_gguf_model(path) {
+                let backups: Vec<_> = crate::models::whisper_fallback_model()
+                    .into_iter()
+                    .chain(bundled)
+                    .collect();
+                return Ok(Box::new(ProcessTranscriber::load_cohere(path, &backups)?));
+            }
+            if path.is_file() && !lailaisay_stt::is_transcribe_cpp_model(path) {
+                return Ok(Box::new(ProcessTranscriber::load_whisper(
+                    path,
+                    bundled.as_deref(),
+                )?));
+            }
+        }
+    }
+    Ok(open_auto(model, sidecar)?)
 }
 
 /// Dictate pipeline result. `local` is the pre-LLM body shown as 辨識生稿.

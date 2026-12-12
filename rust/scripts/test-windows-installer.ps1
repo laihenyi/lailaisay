@@ -3,6 +3,7 @@
 param([string]$Installer = '')
 $ErrorActionPreference = 'Stop'
 if ($env:CI -ne 'true') { throw 'Installer smoke test is restricted to disposable CI runners' }
+. (Join-Path $PSScriptRoot 'windows-speech-payload.ps1')
 $root = Split-Path -Parent $PSScriptRoot
 $output = Join-Path $root 'dist/windows/installer'
 if (-not $Installer) {
@@ -58,10 +59,32 @@ function Assert-UserDataPreserved {
         }
     }
 }
+function Assert-InstalledSpeechPayload {
+    foreach ($file in $speechPayload) {
+        $path = Join-Path $installDir $file
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -eq 0) {
+            throw "Installed speech file missing or empty: $file"
+        }
+    }
+    if (-not (Test-BundledWhisperModel (Join-Path $installDir $bundledWhisperModel))) {
+        throw "Installed model failed size or SHA-256 check: $bundledWhisperModel"
+    }
+}
+function Assert-SpeechPayloadRemoved {
+    foreach ($file in $speechPayload) {
+        if (Test-Path -LiteralPath (Join-Path $installDir $file)) { throw "Uninstall left behind: $file" }
+    }
+}
 $commonArgs = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/LANG=chinesetraditional', "/DIR=`"$installDir`"")
 # Compile an older-branded Rust installer with the same AppId to exercise renaming.
 $oldPayload = Join-Path $testRoot 'old-payload'
-Copy-Item (Join-Path $output 'payload') $oldPayload -Recurse
+# The old package did not ship Cohere or a fallback model. Only the upgrade
+# should introduce these files into the installation.
+New-Item -ItemType Directory -Path $oldPayload | Out-Null
+$newSpeechFiles = $cohereWorkers + @($bundledWhisperModel, $bundledWhisperLicense)
+Get-ChildItem -LiteralPath (Join-Path $output 'payload') |
+    Where-Object { $_.Name -notin $newSpeechFiles } |
+    Copy-Item -Destination $oldPayload -Recurse
 Rename-Item (Join-Path $oldPayload 'lailaisay-app.exe') 'tok-app.exe'
 foreach ($backend in @('cpu', 'avx2', 'vulkan')) {
     Rename-Item (Join-Path $oldPayload "lailaisay-whisper-$backend.exe") "tok-whisper-$backend.exe"
@@ -100,7 +123,8 @@ if ($registered.DisplayName -ne 'lailaisay') { throw 'Product display name was n
 if ($registered.DisplayVersion -ne $info.version) { throw 'Installed version mismatch' }
 if ($registered.InstallLocation.TrimEnd('\') -ne $installDir.TrimEnd('\')) { throw 'Upgrade changed install directory' }
 if (-not (Test-Path $desktopLink)) { throw 'Selected desktop shortcut missing' }
-foreach ($file in @('lailaisay-app.exe', 'lailaisay-whisper-cpu.exe', 'lailaisay-whisper-avx2.exe', 'lailaisay-whisper-vulkan.exe', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'lailaisay.ico', 'FONT-LICENSE.txt')) {
+Assert-InstalledSpeechPayload
+foreach ($file in @('lailaisay-app.exe', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'lailaisay.ico', 'FONT-LICENSE.txt')) {
     if (-not (Test-Path (Join-Path $installDir $file))) { throw "Installed file missing: $file" }
 }
 if (-not (Test-Path (Join-Path $programs 'lailaisay.lnk'))) { throw 'Renamed Start menu shortcut missing' }
@@ -119,9 +143,12 @@ Get-Content (Join-Path $testRoot 'installed-inference.err')
 $text = Get-Content (Join-Path $testRoot 'installed-inference.out') -Raw
 if ($text -notmatch 'country') { throw 'Installed app did not transcribe expected speech' }
 Write-Host "Installed inference passed in $(((Get-Date) - $started).TotalSeconds) seconds"
+python -X utf8 (Join-Path $PSScriptRoot 'test_windows_cohere.py') --app (Join-Path $installDir 'lailaisay-app.exe') --assets $env:RUNNER_TEMP --installed
+if ($LASTEXITCODE -ne 0) { throw 'Installed Cohere and bundled Whisper checks failed' }
 
 $uninstaller = Get-InstalledUninstaller
 if ((Invoke-TestProcess $uninstaller @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') 'uninstall') -ne 0) { throw 'Uninstall failed' }
+Assert-SpeechPayloadRemoved
 if ((Test-Path $registryPath) -or (Test-Path (Join-Path $installDir 'lailaisay-app.exe')) -or
     (Test-Path (Join-Path $programs 'lailaisay.lnk')) -or (Test-Path $desktopLink)) {
     throw 'Uninstall left program files, registration or shortcuts behind'
@@ -129,9 +156,11 @@ if ((Test-Path $registryPath) -or (Test-Path (Join-Path $installDir 'lailaisay-a
 Assert-UserDataPreserved
 # Also cover a fresh renamed install with no desktop task selected.
 if ((Invoke-TestProcess $Installer ($commonArgs + '/TASKS=""') 'fresh-renamed-install') -ne 0) { throw 'Fresh renamed installation failed' }
+Assert-InstalledSpeechPayload
 if (Test-Path $desktopLink) { throw 'Unselected desktop shortcut was created' }
 if (-not (Test-Path (Join-Path $programs 'lailaisay.lnk'))) { throw 'Fresh renamed Start menu shortcut missing' }
 $uninstaller = Get-InstalledUninstaller
 if ((Invoke-TestProcess $uninstaller @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') 'fresh-renamed-uninstall') -ne 0) { throw 'Fresh renamed uninstall failed' }
+Assert-SpeechPayloadRemoved
 Assert-UserDataPreserved
-Write-Host 'PASS: fresh install, Tok-to-lailaisay upgrade and shortcut cleanup, running-app guards, installed Whisper inference, uninstall, data preservation'
+Write-Host 'PASS: fresh install, Tok-to-lailaisay upgrade and shortcut cleanup, running-app guards, installed Cohere and Whisper inference, uninstall, data preservation'

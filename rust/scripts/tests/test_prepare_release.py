@@ -1,4 +1,5 @@
 """Offline release fixtures. Apple signing and GitHub are exercised separately on release builds."""
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -34,19 +35,27 @@ class ReleaseTests(unittest.TestCase):
         self.exe = f"lailaisay-Setup-{self.win_version}-x64.exe"
         (self.windows / self.exe).write_bytes(b"MZsetup")
         release.checksum(self.windows / self.exe, create=True)
+        digest = patch.object(release, "BUNDLED_WHISPER_SHA256", hashlib.sha256(b"tiny fixture").hexdigest())
+        self.addCleanup(digest.stop)
+        digest.start()
         self.portable()
         signer = patch.object(release, "check_macs")
         self.addCleanup(signer.stop)
         self.signer = signer.start()
 
-    def portable(self, omit=None, **overrides):
+    def portable(self, omit=None, files=None, **overrides):
         info = dict(version=self.win_version, commit=self.commit)
         info.update(overrides)
+        payload = {name: b"MZpayload" for name in release.WINDOWS_FILES}
+        payload["build-info.json"] = json.dumps(info)
+        payload[release.BUNDLED_WHISPER] = b"tiny fixture"
+        payload["WHISPER-LICENSE.txt"] = (release.ROOT / "windows/WHISPER-LICENSE.txt").read_bytes()
+        payload.update(files or {})
         path = self.windows / release.PORTABLE
         with zipfile.ZipFile(path, "w") as z:
-            for name in release.WINDOWS_FILES - {omit}:
-                body = json.dumps(info) if name == "build-info.json" else "MZpayload"
-                z.writestr("lailaisay/" + name, body)
+            for name, body in payload.items():
+                if name != omit:
+                    z.writestr("lailaisay/" + name, body)
         release.checksum(path, create=True)
 
     def gh(self, *args, **kwargs):
@@ -110,6 +119,23 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Checksum mismatch"):
             self.assemble()
         self.assertFalse(self.folder.exists())
+
+    def test_windows_requires_both_cohere_workers_and_offline_fallback(self):
+        for name in ("lailaisay-cohere-cpu.exe", "lailaisay-cohere-vulkan.exe",
+                     "ggml-tiny-q5_1.bin", "WHISPER-LICENSE.txt"):
+            self.portable(omit=name)
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "Missing Windows file"):
+                self.assemble()
+            self.assertFalse(self.folder.exists())
+
+    def test_new_outer_checksum_cannot_hide_a_bad_windows_payload(self):
+        for name, message in ((release.BUNDLED_WHISPER, "Incorrect bundled Whisper model"),
+                              ("WHISPER-LICENSE.txt", "Incorrect bundled Whisper license"),
+                              ("unexpected.GGUF", "downloaded separately")):
+            self.portable(files={name: b"substituted"})
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, message):
+                self.assemble()
+            self.assertFalse(self.folder.exists())
 
     def test_reject_windows_crlf_that_breaks_macos_shasum(self):
         for name in (self.exe, release.PORTABLE):

@@ -19,8 +19,11 @@ PKG = "lailaisay.pkg"
 DIRECT = "lailaisay-notarized.zip"
 PORTABLE = "lailaisay-windows.zip"
 APP = "lailaisay.app"
+BUNDLED_WHISPER = "ggml-tiny-q5_1.bin"
+BUNDLED_WHISPER_SHA256 = "818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7"
 WINDOWS_FILES = {
     "lailaisay-app.exe", "lailaisay-whisper-cpu.exe", "lailaisay-whisper-avx2.exe",
+    "lailaisay-cohere-cpu.exe", "lailaisay-cohere-vulkan.exe", BUNDLED_WHISPER, "WHISPER-LICENSE.txt",
     "lailaisay-whisper-vulkan.exe", "lailaisay-diagnostics.cmd", "LICENSE",
     "FONT-LICENSE.txt", "README.txt", "build-info.json",
 }
@@ -104,6 +107,7 @@ def check_windows(folder, win_version, commit):
         require(len(names) == len(set(names)) and all(
             n.startswith("lailaisay/") and ".." not in n.split("/") and "\\" not in n for n in names),
             "Invalid portable archive paths")
+        require(not any(n.lower().endswith(".gguf") for n in names), "Cohere weights must be downloaded separately")
         require(archive.testzip() is None, "Portable archive failed CRC")
         for name in WINDOWS_FILES:
             path = "lailaisay/" + name
@@ -111,6 +115,12 @@ def check_windows(folder, win_version, commit):
             if name.endswith(".exe"):
                 with archive.open(path) as exe:
                     require(exe.read(2) == b"MZ", f"Invalid Windows executable: {name}")
+        with archive.open("lailaisay/" + BUNDLED_WHISPER) as model:
+            require(hashlib.file_digest(model, "sha256").hexdigest() == BUNDLED_WHISPER_SHA256,
+                    "Incorrect bundled Whisper model")
+        license_text = archive.read("lailaisay/WHISPER-LICENSE.txt").decode("utf-8").splitlines()
+        require(license_text == (ROOT / "windows/WHISPER-LICENSE.txt").read_text(encoding="utf-8").splitlines(),
+                "Incorrect bundled Whisper license")
         info = json.loads(archive.read("lailaisay/build-info.json"))
         require(info["version"] == win_version and info["commit"] == commit,
                 "Portable archive version/commit mismatch")

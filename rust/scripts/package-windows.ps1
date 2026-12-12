@@ -2,14 +2,14 @@
 #
 #   cd rust
 #   powershell -File scripts/package-windows.ps1
-#   powershell -File scripts/package-windows.ps1 -Features mic,whisper -Zip
+#   powershell -File scripts/package-windows.ps1 -Features mic,whisper,windows-cohere -Zip
 #   powershell -File scripts/package-windows.ps1 -SkipBuild -BinPath target\release\lailaisay-app.exe
 #
 # Layout-only (CI / docs check, no real exe required):
 #   powershell -File scripts/package-windows.ps1 -LayoutOnly
 [CmdletBinding()]
 param(
-    [string]$Features = "mic,whisper",
+    [string]$Features = "mic,whisper,windows-cohere",
     [switch]$SkipBuild,
     [switch]$LayoutOnly,
     [switch]$Zip,
@@ -19,6 +19,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'windows-speech-payload.ps1')
+# windows-cohere enables Whisper transitively, including for custom feature lists.
+$bundleSpeech = $Features -match '(^|[,/\s])(whisper|windows-cohere)($|[,\s])'
 if (-not $OutDir) {
     $OutDir = Join-Path $Root "dist\windows\lailaisay"
 }
@@ -36,7 +39,9 @@ Run:
 
   .\$BinName
 
-Full local STT: automatic Vulkan GPU detection, then AVX2 CPU, then compatible CPU.
+Choose Cohere Transcribe 2.0 Q8 for accuracy or Nano Q8 for speed in Settings.
+Cohere uses a Vulkan or CPU worker. Whisper supports Vulkan, AVX2 and baseline CPU.
+The bundled multilingual Whisper Tiny model provides an offline fallback.
 Includes pure-Rust VAD silence protection, Taiwan-Mandarin phonetic matching, confidence-gated
 beam rescoring, and Quick-Fix correction learning (tray: 修正上一句並學習…).
 The GPU worker is isolated: missing drivers or native GPU failures retry the same audio on CPU.
@@ -55,7 +60,7 @@ See WINDOWS.md in the repo for paste limits, CI, and packaging notes.
 No API keys or Ollama required. GPU use requires a compatible Vulkan driver.
 Users do not need the Vulkan SDK. If GPU fails, update the display driver and
 restart lailaisay to retry. For slower CPUs, select base or tiny in Settings.
-Keep all lailaisay-whisper-*.exe files beside lailaisay-app.exe.
+Keep all worker executables, $bundledWhisperModel and $bundledWhisperLicense beside lailaisay-app.exe.
 "@
     Set-Content -Path (Join-Path $DestDir "README.txt") -Value $readme -Encoding UTF8
 }
@@ -78,10 +83,13 @@ function Write-PortableArchive {
 if (-not $LayoutOnly) {
     $version = & (Join-Path $PSScriptRoot 'package-windows-installer.ps1') -VersionOnly
 }
-New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
-Get-ChildItem -Path $OutDir -Force | Remove-Item -Recurse -Force
+function Initialize-PortableFolder {
+    New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+    Get-ChildItem -LiteralPath $OutDir -Force | Remove-Item -Recurse -Force
+}
 
 if ($LayoutOnly) {
+    Initialize-PortableFolder
     $stub = Join-Path $OutDir "lailaisay-app.exe.txt"
     Set-Content -Path $stub -Value "lailaisay Windows layout stub. Build on Windows without -LayoutOnly." -Encoding UTF8
     Write-AppReadme -DestDir $OutDir -BinName "lailaisay-app.exe"
@@ -107,7 +115,7 @@ if (-not $bin) {
     } else {
         Push-Location $Root
         try {
-            if ($Features -match 'whisper') {
+            if ($bundleSpeech) {
                 & (Join-Path $PSScriptRoot "build-windows.ps1")
             } else {
             $cargoArgs = @("build", "--release", "-p", "lailaisay-app")
@@ -125,19 +133,33 @@ if (-not $bin) {
     }
 }
 
-if (-not (Test-Path $bin)) {
+if (-not (Test-Path -LiteralPath $bin -PathType Leaf)) {
     throw "lailaisay-app binary not found: $bin"
 }
 
-$exeName = "lailaisay-app.exe"
-Copy-Item $bin (Join-Path $OutDir $exeName)
-if ($Features -match 'whisper') {
-    foreach ($worker in @('lailaisay-whisper-cpu.exe', 'lailaisay-whisper-avx2.exe', 'lailaisay-whisper-vulkan.exe')) {
-        $source = Join-Path (Split-Path $bin) $worker
-        if (-not (Test-Path $source)) { throw "Missing worker: $source. Run scripts/build-windows.ps1 first." }
-        Copy-Item $source (Join-Path $OutDir $worker)
+# Validate all speech assets before replacing an existing portable folder.
+$sources = @()
+if ($bundleSpeech) {
+    $binDir = Split-Path -Parent (Resolve-Path -LiteralPath $bin).Path
+    foreach ($file in $speechPayload) {
+        $source = if ($file -eq $bundledWhisperLicense) {
+            Join-Path $Root "windows/$file"
+        } else {
+            Join-Path $binDir $file
+        }
+        if (-not (Test-Path -LiteralPath $source -PathType Leaf) -or (Get-Item -LiteralPath $source).Length -eq 0) {
+            throw "Missing speech payload: $source. Run scripts/build-windows.ps1 first."
+        }
+        if ($file -eq $bundledWhisperModel -and -not (Test-BundledWhisperModel $source)) {
+            throw "Bad size or SHA-256 for $file"
+        }
+        $sources += $source
     }
 }
+Initialize-PortableFolder
+$exeName = "lailaisay-app.exe"
+Copy-Item -LiteralPath $bin -Destination (Join-Path $OutDir $exeName)
+foreach ($source in $sources) { Copy-Item -LiteralPath $source -Destination $OutDir }
 $diagnostics = @'
 @echo off
 cd /d "%~dp0"

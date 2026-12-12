@@ -201,6 +201,10 @@ impl SharedState {
             == Some(path)
             && (!self.model_ready()
                 || !self.stt_warning.is_empty()
+                || self
+                    .stt
+                    .as_ref()
+                    .is_some_and(|stt| stt.using_fallback_model())
                 || self.stt_path.as_deref() != Some(path))
     }
 
@@ -225,6 +229,20 @@ impl SharedState {
         let (backend, note) = match want.as_deref() {
             Some(path) => match open_stt(Some(path)) {
                 Ok(boxed) => {
+                    #[cfg(all(windows, feature = "windows-cohere"))]
+                    if self
+                        .settings
+                        .selected_whisper_model
+                        .as_deref()
+                        .is_some_and(|name| {
+                            lailaisay_stt::is_cohere_transcribe_gguf_model(Path::new(name))
+                        })
+                        && !lailaisay_stt::is_transcribe_cpp_model(path)
+                    {
+                        self.stt_warning =
+                            "所選的 Cohere 模型遺失或不完整，已使用 Whisper 備援。請重新下載模型。"
+                                .into();
+                    }
                     tracing::info!(
                         path = %path.display(),
                         "STT resident — reused for every utterance until the selected model changes"

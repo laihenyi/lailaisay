@@ -33,14 +33,17 @@ pub mod worker_protocol;
 #[cfg(feature = "whisper")]
 pub mod whisper;
 
-#[cfg(all(feature = "qwen", target_os = "macos"))]
+#[cfg(any(all(feature = "qwen", target_os = "macos"), feature = "cohere-worker"))]
 pub mod qwen;
 
-/// Whether this build can run transcribe.cpp GGUF models (Qwen3-ASR and
-/// Breeze-ASR-25 on macOS with the `qwen` feature). Menus hide these models
-/// otherwise so Windows and non-`qwen` builds never offer unloadable weights.
+/// The in-process Mac backend supports the full GGUF catalog.
 pub const fn transcribe_cpp_supported() -> bool {
     cfg!(all(feature = "qwen", target_os = "macos"))
+}
+
+/// The isolated Windows backend is intentionally limited to Cohere Transcribe 2.0.
+pub const fn cohere_supported() -> bool {
+    transcribe_cpp_supported() || cfg!(all(windows, feature = "process-cohere"))
 }
 
 /// Backward-compatible alias for [`transcribe_cpp_supported`].
@@ -205,6 +208,11 @@ pub trait Transcriber: Send + Sync {
         None
     }
 
+    /// True after a resident decoder has had to switch to its backup model.
+    fn using_fallback_model(&self) -> bool {
+        false
+    }
+
     fn transcribe_pcm16k(
         &self,
         samples: &[f32],
@@ -276,6 +284,13 @@ pub fn open_backend(
             let path = model.ok_or_else(|| {
                 SttError::Whisper("pass --model / path to a Qwen3-ASR, Breeze-ASR-25 or Cohere Transcribe .gguf file".into())
             })?;
+            #[cfg(all(windows, feature = "process-cohere"))]
+            if is_cohere_transcribe_gguf_model(path) {
+                return Ok(Box::new(process_whisper::ProcessTranscriber::load_cohere(
+                    path,
+                    &[],
+                )?));
+            }
             open_qwen(path)
         }
         BackendKind::Whisper => {
@@ -313,7 +328,7 @@ fn open_qwen(path: &Path) -> Result<Box<dyn Transcriber>> {
 #[cfg(not(all(feature = "qwen", target_os = "macos")))]
 fn open_qwen(_path: &Path) -> Result<Box<dyn Transcriber>> {
     Err(SttError::Whisper(
-        "Qwen3-ASR 需要 macOS 並以 `--features qwen` 編譯（此版本不含 Qwen3-ASR）".into(),
+        "此版本未包含所選 GGUF 模型的辨識引擎。".into(),
     ))
 }
 
@@ -614,6 +629,8 @@ mod timestamp_tests {
             samples: vec![0.0],
             language: Some("zh".into()),
             prompt: None,
+            user_prompt: None,
+            vocabulary: Vec::new(),
             allow_beam_rescore: Some(true),
         };
         let json = serde_json::to_string(&with_beam).unwrap();

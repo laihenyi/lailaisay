@@ -127,7 +127,7 @@ pub fn needs_wizard(platform: Platform, probe: &Probe, trial_pending: bool) -> b
 }
 
 pub fn recommended_model_id() -> &'static str {
-    if lailaisay_stt::transcribe_cpp_supported() {
+    if lailaisay_stt::cohere_supported() {
         crate::models::COHERE_Q8.id
     } else {
         "large-v3-turbo"
@@ -274,7 +274,7 @@ mod tests {
         assert!(crate::models::catalog_by_id(id).is_some());
         assert!(crate::models::visible_catalog().any(|e| e.id == id));
         assert!(crate::models::visible_catalog().any(|e| e.id == SMALL_MODEL_ID));
-        if lailaisay_stt::qwen_supported() {
+        if lailaisay_stt::cohere_supported() {
             assert_eq!(id, "cohere-transcribe-2.0");
         } else {
             assert_eq!(id, "large-v3-turbo");
@@ -284,7 +284,7 @@ mod tests {
     #[test]
     fn nano_is_optional_and_never_replaces_the_recommendation_or_small() {
         let ids: Vec<_> = model_choices().map(|entry| entry.id).collect();
-        if lailaisay_stt::transcribe_cpp_supported() {
+        if lailaisay_stt::cohere_supported() {
             assert_eq!(
                 ids,
                 [
@@ -300,6 +300,22 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(windows, feature = "windows-cohere"))]
+    fn windows_cohere_startup_recommends_full_q8_and_keeps_whisper_available() {
+        assert_eq!(Platform::current(), Platform::Windows);
+        assert_eq!(recommended_model_id(), crate::models::COHERE_Q8.id);
+        assert_eq!(
+            model_choices().map(|entry| entry.id).collect::<Vec<_>>(),
+            [
+                crate::models::COHERE_Q8.id,
+                crate::models::COHERE_NANO_Q8.id,
+                SMALL_MODEL_ID
+            ]
+        );
+        assert!(!lailaisay_stt::qwen_supported());
+    }
+
+    #[test]
     fn load_failure_is_surfaced_but_a_plain_missing_model_is_not() {
         let failed = "dummy (failed to load /m/x.bin: bad magic)";
         assert_eq!(model_load_error(failed), Some(failed));
@@ -310,7 +326,10 @@ mod tests {
     #[test]
     fn dismissing_the_wizard_keeps_it_closed_until_relaunch() {
         assert!(wizard_should_open(true, false));
-        assert!(!wizard_should_open(true, true), "稍後再說 must reach normal settings");
+        assert!(
+            !wizard_should_open(true, true),
+            "稍後再說 must reach normal settings"
+        );
         assert!(!wizard_should_open(false, false));
     }
 }

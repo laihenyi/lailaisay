@@ -2,7 +2,7 @@
 
 lailaisay is a Rust desktop dictation application for macOS and Windows. Application logic, UI, audio coordination, hotkeys, paste and settings are maintained in this workspace. There is no separate application implementation or model picker from the predecessor.
 
-Speech recognition uses `whisper-rs` and its native whisper.cpp dependency; macOS uses Metal and Windows packages Vulkan plus CPU workers. Shell, PowerShell, Inno Setup, CMake, plist and YAML files are build/configuration assets, not another application implementation.
+Speech recognition uses transcribe.cpp for Cohere and whisper.cpp for Whisper. macOS uses Metal. Windows runs each engine in separate Vulkan and CPU processes to keep the native ggml libraries isolated.
 
 ## Workspace
 
@@ -41,7 +41,9 @@ cargo run -p lailaisay-app --release --features whisper -- --once \
 
 The model menu lists usable local ggml/gguf files from the application cache, `TOK_WHISPER_MODEL`, and MacWhisper. The catalog downloads multilingual tiny, base, small, medium, large-v3 and large-v3-turbo. 
 
-**Cohere Transcribe 2.0 (macOS, `--features qwen`).** The first-run wizard recommends the full Q8 model (準確模式, about 2.4 GB). The optional [Nano Q8 model](https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf) (極速模式, about 528 MB) reduces latency at a possible cost in accuracy. The downloader verifies the pinned Nano file's SHA-256 before installing it. Both modes use the existing `selectedWhisperModel` path. To switch, open 設定 → 語音模型, choose a mode and save.
+**Cohere Transcribe 2.0 (macOS with `qwen`, Windows with `scripts/build-windows.ps1`).** The first-run wizard recommends full Q8 (準確模式, about 2.4 GB). The optional [Nano Q8 model](https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf) (極速模式, about 528 MB) can reduce latency at a possible cost in accuracy. The downloader verifies each pinned file's SHA-256 before installation. Both modes use the existing `selectedWhisperModel` path. To switch, open 設定 → 語音模型, choose a mode and save.
+
+**Windows Whisper fallback.** The host uses `windows-cohere` and launches separate Vulkan and CPU workers for the selected Cohere model. On failure it retries the same recording with a local Whisper model, then the bundled multilingual Tiny Q5_1 model. The saved preference survives fallback. A successful silence result stays empty. See [WINDOWS.md](WINDOWS.md) for build and diagnostic details.
 
 **Qwen3-ASR & Breeze-ASR-25 (macOS, `--features qwen`).** The catalog downloads Qwen3-ASR 1.7B/0.6B GGUF files (`Qwen3-ASR-*.gguf`, from `handy-computer/Qwen3-ASR-*-gguf`) and optional Taiwan-Mandarin Breeze-ASR-25 GGUF (`Breeze-ASR-25-*.gguf`, MediaTek Research, Apache 2.0). They run through [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) (ggml, Metal), selected by file name in `lailaisay_stt::open_auto`; dynamic contextual vocabulary goes in as the prompt (capped and gated on detected speech to avoid silence prompt-echo). transcribe.cpp is linked as shared libraries because a static copy collides with whisper.cpp's ggml symbols: `package-macos-app.sh` copies and signs them in `Contents/Frameworks` (both Developer ID and Mac App Store `--app-store` variants), and `cargo run` finds them through an rpath to the build directory. If a GGUF model fails to load, the app falls back to a Whisper model and says why in settings. Try it without the app: `cargo run -p lailaisay-cli --features qwen,whisper -- transcribe --model Qwen3-ASR-1.7B-Q4_K_M.gguf --file x.wav`.
 

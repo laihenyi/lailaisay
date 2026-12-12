@@ -1,7 +1,7 @@
 //! Qwen3-ASR, Breeze-ASR-25 and Cohere Transcribe GGUF models through transcribe.cpp.
 //!
-//! Compiled with the `qwen` feature on macOS. transcribe.cpp is linked as a
-//! shared library so its ggml does not collide with whisper.cpp's copy.
+//! The Mac host links transcribe.cpp dynamically. The Windows Cohere worker
+//! links it in a separate process so its ggml cannot collide with Whisper's.
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -69,16 +69,46 @@ pub type QwenTranscriber = TranscribeCppTranscriber;
 
 impl TranscribeCppTranscriber {
     pub fn load(path: &Path) -> Result<Self> {
+        Self::load_with(path, &transcribe_cpp::ModelOptions::default(), false)
+    }
+
+    #[cfg(feature = "cohere-worker")]
+    pub fn load_cohere(path: &Path, backend: transcribe_cpp::Backend) -> Result<Self> {
+        let options = transcribe_cpp::ModelOptions {
+            backend,
+            ..Default::default()
+        };
+        Self::load_with(path, &options, true)
+    }
+
+    fn load_with(
+        path: &Path,
+        options: &transcribe_cpp::ModelOptions,
+        cohere_only: bool,
+    ) -> Result<Self> {
         let started = std::time::Instant::now();
         let family = ModelFamily::of(path);
         let is_breeze = family == ModelFamily::Breeze;
-        let model = Model::load(path).map_err(error)?;
+        let model = Model::load_with(path, options).map_err(error)?;
+        if cohere_only {
+            let expected = match family {
+                ModelFamily::Cohere => "cohere-transcribe-2.0",
+                ModelFamily::CohereNano => "cohere-transcribe-2.0-nano",
+                _ => return Err(error("expected a Cohere Transcribe 2.0 model")),
+            };
+            if model.arch() != "cohere_v2" || model.variant() != expected {
+                return Err(error(format!("model does not match {expected}")));
+            }
+        }
         let session = model.session().map_err(error)?;
         let backend = format!("{:?}", model.backend());
-        // First run compiles the Metal pipelines; pay that now, not on the first dictation.
+        // Warm up GPU pipelines before declaring the worker ready.
         let silence = vec![0.0f32; WHISPER_SAMPLE_RATE as usize];
         let mut session = session;
-        let _ = session.run(&silence, &RunOptions::default());
+        let warmup = session.run(&silence, &RunOptions::default());
+        if cohere_only {
+            warmup.map_err(error)?;
+        }
         eprintln!(
             "[lailaisay-stt] {} load {} backend={backend} in {:.2}s",
             family.log_tag(),
@@ -142,7 +172,7 @@ impl Transcriber for TranscribeCppTranscriber {
         // "zh-TW" → "zh"; Traditional output is a post-step, as with Whisper.
         options.language = language
             .map(|l| l.split(['-', '_']).next().unwrap_or(l).to_string())
-            .filter(|l| !l.is_empty());
+            .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("auto"));
         if self.is_breeze {
             // Breeze-ASR-25 is Whisper-large-v2 architecture inside transcribe.cpp.
             // transcribe-cpp forbids combining WhisperRunOptions::initial_prompt

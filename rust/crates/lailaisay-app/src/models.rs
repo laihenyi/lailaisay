@@ -21,9 +21,9 @@ pub struct CatalogEntry {
 pub const COHERE_Q8: CatalogEntry = CatalogEntry {
     id: "cohere-transcribe-2.0",
     filename: "cohere-transcribe-2.0-Q8_0.gguf",
-    label: "Cohere Transcribe 2.0 Q8 · 準確（推薦）",
+    label: "Cohere Transcribe 2.0 Q8 · 準確模式（推薦）",
     size_hint: "~2.4 GB",
-    min_bytes: 2_000_000_000,
+    min_bytes: 2_352_361_856,
 };
 
 pub const COHERE_NANO_Q8: CatalogEntry = CatalogEntry {
@@ -34,9 +34,13 @@ pub const COHERE_NANO_Q8: CatalogEntry = CatalogEntry {
     min_bytes: 527_797_280,
 };
 
-// Pin the same Nano conversion used for the accuracy and latency comparison.
+// Pin both Q8 conversions so a repository update cannot silently change the weights.
+const FULL_REVISION: &str = "7218fde3c8766bdbc0bea5e1f9c34af6c76d1d85";
+const FULL_SHA256: &str = "5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca";
 const NANO_REVISION: &str = "e964315c3683c5c767418452ccce0819f455ac11";
 const NANO_SHA256: &str = "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89";
+const BUNDLED_WHISPER_FILENAME: &str = "ggml-tiny-q5_1.bin";
+const BUNDLED_WHISPER_BYTES: u64 = 32_152_673;
 
 /// Downloadable whisper.cpp and transcribe.cpp weights.
 pub const CATALOG: &[CatalogEntry] = &[
@@ -133,6 +137,7 @@ pub enum ModelSource {
     Local,
     Env,
     MacWhisper,
+    Bundled,
 }
 
 impl ModelSource {
@@ -141,6 +146,7 @@ impl ModelSource {
             Self::Local => "lailaisay",
             Self::Env => "TOK_WHISPER_MODEL",
             Self::MacWhisper => "MacWhisper",
+            Self::Bundled => "內建",
         }
     }
 }
@@ -151,8 +157,26 @@ pub struct FoundModel {
     pub source: ModelSource,
 }
 
-fn supported_model(path: &Path) -> bool {
-    lailaisay_stt::transcribe_cpp_supported() || !lailaisay_stt::is_transcribe_cpp_model(path)
+fn cohere_entry(path: &Path) -> Option<&'static CatalogEntry> {
+    let filename = path.file_name()?;
+    [&COHERE_Q8, &COHERE_NANO_Q8]
+        .into_iter()
+        .find(|entry| filename.eq_ignore_ascii_case(entry.filename))
+}
+
+fn supported_model_for(path: &Path, full_catalog: bool, cohere: bool) -> bool {
+    // Windows ships the two Cohere Q8 models, without the Qwen/Breeze runtime.
+    full_catalog
+        || !lailaisay_stt::is_transcribe_cpp_model(path)
+        || (cohere && cohere_entry(path).is_some())
+}
+
+pub(crate) fn supported_model(path: &Path) -> bool {
+    supported_model_for(
+        path,
+        lailaisay_stt::transcribe_cpp_supported(),
+        lailaisay_stt::cohere_supported(),
+    )
 }
 
 /// Catalog entries this build can actually run.
@@ -208,7 +232,11 @@ fn qwen_catalog_url(entry: &CatalogEntry) -> Option<String> {
     if !lailaisay_stt::is_qwen_asr_model(Path::new(entry.filename)) {
         return None;
     }
-    let size = if entry.filename.contains("0.6B") { "0.6B" } else { "1.7B" };
+    let size = if entry.filename.contains("0.6B") {
+        "0.6B"
+    } else {
+        "1.7B"
+    };
     Some(format!(
         "https://huggingface.co/handy-computer/Qwen3-ASR-{size}-gguf/resolve/main/{}",
         entry.filename
@@ -234,11 +262,11 @@ fn cohere_catalog_url(entry: &CatalogEntry) -> Option<String> {
             entry.filename
         ));
     }
-    if !lailaisay_stt::is_cohere_transcribe_gguf_model(Path::new(entry.filename)) {
+    if entry.id != COHERE_Q8.id {
         return None;
     }
     Some(format!(
-        "https://huggingface.co/Glimpse-Dictation/Cohere-Transcribe-2.0-gguf/resolve/main/{}",
+        "https://huggingface.co/Glimpse-Dictation/Cohere-Transcribe-2.0-gguf/resolve/{FULL_REVISION}/{}",
         entry.filename
     ))
 }
@@ -303,8 +331,15 @@ pub(crate) fn usable_model_file(path: &Path) -> bool {
     if !supported_model(path) {
         return false;
     }
-    if lailaisay_core::paths::is_cohere_nano_q8(path) {
-        return file_looks_complete(path, COHERE_NANO_Q8.min_bytes);
+    if let Some(entry) = cohere_entry(path) {
+        return file_looks_complete(path, entry.min_bytes);
+    }
+    if cfg!(all(windows, feature = "windows-cohere"))
+        && path
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(BUNDLED_WHISPER_FILENAME))
+    {
+        return valid_bundled_whisper(path);
     }
     path.is_file()
 }
@@ -365,6 +400,7 @@ pub fn friendly_model_label(model: &FoundModel) -> String {
         .map(|m| format!(" · {}", human_bytes(m.len())))
         .unwrap_or_default();
     let friendly = match name.as_str() {
+        BUNDLED_WHISPER_FILENAME => "Whisper 備援 · Tiny Q5_1",
         "ggml-tiny.bin" => "Tiny · 快速測試",
         "ggml-base.bin" => "Base · 輕量",
         "ggml-small.bin" | "ggml-model-whisper-small.bin" => "Small · 速度與品質平衡",
@@ -397,6 +433,14 @@ pub fn human_bytes(n: u64) -> String {
 /// when one exists, so a leftover `ggml-model-whisper-small.bin` path cannot
 /// silently load even if that file is still on disk.
 pub fn resolve_whisper_model(settings: &LailaisaySettings) -> Option<PathBuf> {
+    resolve_with_bundled(settings, bundled_whisper_model)
+}
+
+fn resolve_with_bundled(
+    settings: &LailaisaySettings,
+    bundled: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let mut missing_cohere = false;
     if let Some(raw) = settings.selected_whisper_model.as_deref() {
         if !raw.is_empty() {
             let remapped = remapped_selected_whisper_model(raw);
@@ -409,15 +453,38 @@ pub fn resolve_whisper_model(settings: &LailaisaySettings) -> Option<PathBuf> {
             if usable_model_file(&in_dir) {
                 return Some(in_dir);
             }
+            missing_cohere = cohere_entry(&as_is).is_some();
         }
     }
     if let Ok(env) = std::env::var("TOK_WHISPER_MODEL") {
         let p = PathBuf::from(env);
-        if usable_model_file(&p) {
+        if usable_model_file(&p) && !(missing_cohere && lailaisay_stt::is_transcribe_cpp_model(&p))
+        {
             return Some(p);
         }
     }
-    whisper_fallback_model()
+    // Do not skip the model picker on a clean install just because the Windows
+    // package has a backup. Never replace the user's saved Cohere preference.
+    whisper_fallback_model().or_else(|| if missing_cohere { bundled() } else { None })
+}
+
+fn valid_bundled_whisper(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == BUNDLED_WHISPER_BYTES)
+}
+
+fn bundled_whisper_next_to(exe: &Path) -> Option<PathBuf> {
+    let path = exe.parent()?.join(BUNDLED_WHISPER_FILENAME);
+    valid_bundled_whisper(&path).then_some(path)
+}
+
+/// Available for explicit selection and failure recovery only. Keep this
+/// separate from list_usable_models so a fresh install still offers full Q8.
+pub fn bundled_whisper_model() -> Option<PathBuf> {
+    if cfg!(all(windows, feature = "windows-cohere")) {
+        bundled_whisper_next_to(&std::env::current_exe().ok()?)
+    } else {
+        None
+    }
 }
 
 /// First local model whisper.cpp can load (transcribe.cpp GGUF files are not whisper.cpp weights).
@@ -453,13 +520,16 @@ const PROGRESS_TICK: Duration = Duration::from_millis(200);
 
 /// Run on the download thread, never on the UI or per-utterance path.
 fn verify_download(entry: &CatalogEntry, path: &Path) -> Result<(), String> {
-    if entry.id == COHERE_NANO_Q8.id {
-        let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-        let mut hash = Sha256::new();
-        std::io::copy(&mut file, &mut hash).map_err(|e| e.to_string())?;
-        if format!("{:x}", hash.finalize()) != NANO_SHA256 {
-            return Err("Nano Q8 模型檔驗證失敗，請重新下載。".into());
-        }
+    let (expected, name) = match entry.id {
+        id if id == COHERE_Q8.id => (FULL_SHA256, "Cohere Q8"),
+        id if id == COHERE_NANO_Q8.id => (NANO_SHA256, "Nano Q8"),
+        _ => return Ok(()),
+    };
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash).map_err(|e| e.to_string())?;
+    if format!("{:x}", hash.finalize()) != expected {
+        return Err(format!("{name} 模型檔驗證失敗，請重新下載。"));
     }
     Ok(())
 }
@@ -478,7 +548,7 @@ pub fn download_catalog_model_with(
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    if entry.id == "tiny" {
+    if entry.id == "tiny" && !cfg!(windows) {
         if let Some(script) = find_download_script() {
             let status = Command::new("bash")
                 .arg(&script)
@@ -490,60 +560,122 @@ pub fn download_catalog_model_with(
             }
         }
     }
-    let url = catalog_url(entry);
-    let tmp = dest.with_extension("bin.partial");
-    let _ = std::fs::remove_file(&tmp);
-    let total = remote_content_length(&url);
-    // curl's own meter goes to stderr, which is a log file or /dev/null for the
-    // GUI; the caller's bar is the user-facing progress.
-    let mut child = Command::new("curl")
-        .args(["-fL", "--retry", "3", "--retry-delay", "2", "-o"])
-        .arg(&tmp)
-        .arg(&url)
+    download_to(entry, &catalog_url(entry), &dest, &mut report)?;
+    Ok(dest)
+}
+
+fn curl_command() -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Do not search the model directory for an executable. Avoid a console
+        // flash on both the HEAD request and the actual download.
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        let mut cmd = Command::new(PathBuf::from(root).join("System32").join("curl.exe"));
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        cmd
+    }
+    #[cfg(not(windows))]
+    Command::new("curl")
+}
+
+fn download_to(
+    entry: &CatalogEntry,
+    url: &str,
+    dest: &Path,
+    report: &mut impl FnMut(DownloadProgress),
+) -> Result<(), String> {
+    // Each process owns its partial. Keep the previous file until a verified
+    // replacement can be installed with a same-directory rename.
+    let tmp = dest.with_extension(format!("{}.partial", uuid::Uuid::new_v4()));
+    let result = download_partial(entry, url, &tmp, report).and_then(|len| {
+        std::fs::rename(&tmp, dest).map_err(|err| {
+            format!(
+                "無法更新 {}，請確認檔案未被占用、資料夾可寫入後重試（{err}）。",
+                entry.filename
+            )
+        })?;
+        report(DownloadProgress {
+            done: len,
+            total: Some(len),
+        });
+        Ok(())
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn download_partial(
+    entry: &CatalogEntry,
+    url: &str,
+    tmp: &Path,
+    report: &mut impl FnMut(DownloadProgress),
+) -> Result<u64, String> {
+    report(DownloadProgress::default());
+    let total = remote_content_length(url);
+    // Windows curl versions differ in how they decode non-ASCII output
+    // arguments. Rust sets the Unicode working directory, curl sees an ASCII name.
+    let dir = tmp.parent().ok_or("找不到模型資料夾")?;
+    let filename = tmp.file_name().ok_or("找不到模型檔名")?;
+    let mut child = curl_command()
+        .current_dir(dir)
+        .args([
+            "-fsL",
+            "--retry",
+            "3",
+            "--retry-delay",
+            "2",
+            "--connect-timeout",
+            "20",
+            "--speed-limit",
+            "1",
+            "--speed-time",
+            "60",
+            "-o",
+        ])
+        .arg(filename)
+        .arg("--")
+        .arg(url)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| {
-            format!("curl failed ({e}); install curl or set TOK_WHISPER_MODEL_BASE_URL")
-        })?;
+        .map_err(|e| format!("無法啟動 curl，請確認系統已安裝 curl（{e}）。"))?;
     report(DownloadProgress { done: 0, total });
     let status = loop {
         match child.try_wait().map_err(|e| e.to_string())? {
             Some(status) => break status,
             None => {
-                let done = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+                let done = std::fs::metadata(tmp).map(|m| m.len()).unwrap_or(0);
                 report(DownloadProgress { done, total });
                 std::thread::sleep(PROGRESS_TICK);
             }
         }
     };
     if !status.success() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("curl exited {status} for {}", entry.filename));
-    }
-    let len = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
-    if len < entry.min_bytes {
-        let _ = std::fs::remove_file(&tmp);
         return Err(format!(
-            "download of {} looks truncated ({} bytes, expected at least {})",
+            "無法下載 {}，請檢查網路連線與磁碟空間後重試（curl {status}）。",
+            entry.filename
+        ));
+    }
+    let len = std::fs::metadata(tmp).map(|m| m.len()).unwrap_or(0);
+    if len < entry.min_bytes {
+        return Err(format!(
+            "{} 未下載完整（{} bytes，至少需要 {} bytes），請重新下載。",
             entry.filename, len, entry.min_bytes
         ));
     }
-    if let Err(err) = verify_download(entry, &tmp) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
-    }
-    std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
-    report(DownloadProgress { done: len, total: Some(len) });
-    Ok(dest)
+    verify_download(entry, tmp)?;
+    Ok(len)
 }
 
 /// `Content-Length` of the final response (best effort: redirect hops and
 /// missing headers just mean "no total", not a failed download).
 fn remote_content_length(url: &str) -> Option<u64> {
     let started = Instant::now();
-    let out = Command::new("curl")
-        .args(["-sIL", "--max-time", "15", url])
+    let out = curl_command()
+        .args(["-sIL", "--max-time", "15", "--", url])
         .stderr(Stdio::null())
         .output()
         .ok()?;
@@ -558,6 +690,10 @@ fn remote_content_length(url: &str) -> Option<u64> {
 fn parse_content_length(headers: &str) -> Option<u64> {
     let mut total = None;
     for line in headers.lines() {
+        if line.starts_with("HTTP/") {
+            total = None;
+            continue;
+        }
         let Some((name, value)) = line.split_once(':') else {
             continue;
         };
@@ -611,6 +747,9 @@ mod tests {
         );
         assert_eq!(parse_content_length(headers), Some(1_319_830_496));
         assert_eq!(parse_content_length("HTTP/2 200\r\n"), None);
+        assert_eq!(parse_content_length(
+            "HTTP/2 302\r\ncontent-length: 151\r\n\r\nHTTP/2 200\r\ntransfer-encoding: chunked\r\n"
+        ), None, "the redirect's length is not the model size");
         assert_eq!(parse_content_length("content-length: nonsense"), None);
         assert_eq!(parse_content_length(""), None);
     }
@@ -661,17 +800,21 @@ mod tests {
     }
 
     #[test]
-    fn cohere_catalog_entry_is_hidden_without_transcribe_cpp_and_has_a_size_floor() {
+    fn cohere_catalog_entry_is_gated_by_cohere_and_has_a_size_floor() {
         let c = catalog_by_id("cohere-transcribe-2.0").expect("cohere entry");
         assert_eq!(c.filename, "cohere-transcribe-2.0-Q8_0.gguf");
         // The real file is 2.35 GB; a truncated download must not count as installed.
-        assert!(c.min_bytes >= 2_000_000_000, "{}", c.min_bytes);
+        assert_eq!(c.min_bytes, 2_352_361_856);
+        assert!(catalog_url(c).ends_with(&format!("/resolve/{FULL_REVISION}/{}", c.filename)));
         assert_eq!(
             visible_catalog().any(|e| e.id == c.id),
-            lailaisay_stt::transcribe_cpp_supported()
+            lailaisay_stt::cohere_supported()
         );
         // Only one entry carries the recommendation label.
-        assert_eq!(CATALOG.iter().filter(|e| e.label.contains("推薦")).count(), 1);
+        assert_eq!(
+            CATALOG.iter().filter(|e| e.label.contains("推薦")).count(),
+            1
+        );
         assert!(c.label.contains("推薦"));
     }
 
@@ -708,7 +851,7 @@ mod tests {
         );
         assert_eq!(
             visible_catalog().any(|e| e.id == nano.id),
-            lailaisay_stt::transcribe_cpp_supported()
+            lailaisay_stt::cohere_supported()
         );
     }
 
@@ -733,9 +876,170 @@ mod tests {
         let shown = visible_catalog()
             .filter(|e| lailaisay_stt::is_qwen_asr_model(Path::new(e.filename)))
             .count();
-        assert_eq!(shown, if lailaisay_stt::qwen_supported() { 4 } else { 0 });
+        assert_eq!(
+            shown,
+            if lailaisay_stt::qwen_supported() {
+                4
+            } else {
+                0
+            }
+        );
         // Whisper entries are always offered.
         assert!(visible_catalog().any(|e| e.id == "large-v3-turbo"));
+    }
+
+    #[test]
+    fn windows_cohere_catalog_offers_only_the_two_q8_variants_and_whisper() {
+        let expected = [
+            "tiny",
+            "base",
+            "small",
+            "medium",
+            "large-v3",
+            "large-v3-turbo",
+            COHERE_Q8.id,
+            COHERE_NANO_Q8.id,
+        ];
+        let windows: Vec<_> = CATALOG
+            .iter()
+            .filter(|entry| supported_model_for(Path::new(entry.filename), false, true))
+            .map(|entry| entry.id)
+            .collect();
+        assert_eq!(windows, expected);
+        assert!(!supported_model_for(
+            Path::new("cohere-transcribe-2.0-Q4.gguf"),
+            false,
+            true
+        ));
+        assert!(supported_model_for(
+            Path::new("COHERE-TRANSCRIBE-2.0-Q8_0.GGUF"),
+            false,
+            true
+        ));
+        assert!(!supported_model_for(
+            Path::new(COHERE_Q8.filename),
+            false,
+            false
+        ));
+        if cfg!(all(windows, feature = "windows-cohere")) {
+            assert_eq!(
+                visible_catalog().map(|e| e.id).collect::<Vec<_>>(),
+                expected
+            );
+            assert!(curl_command().get_program().eq_ignore_ascii_case(
+                Path::new(&std::env::var_os("SystemRoot").unwrap())
+                    .join("System32")
+                    .join("curl.exe")
+                    .as_os_str()
+            ));
+        } else {
+            assert_eq!(bundled_whisper_model(), None);
+        }
+    }
+
+    #[test]
+    fn bundled_whisper_is_opt_in_or_a_last_resort_for_missing_cohere() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("語音 備援 {}", uuid::Uuid::new_v4()));
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let exe = root.join("lailaisay-app.exe");
+        let backup = root.join(BUNDLED_WHISPER_FILENAME);
+        let bundled = || bundled_whisper_next_to(&exe);
+        assert!(bundled().is_none());
+        std::fs::write(&backup, b"short").unwrap();
+        assert!(bundled().is_none(), "truncated backup");
+        std::fs::File::create(&backup)
+            .unwrap()
+            .set_len(BUNDLED_WHISPER_BYTES)
+            .unwrap();
+        assert_eq!(bundled(), Some(backup.clone()));
+
+        let prev_dir = std::env::var_os("TOK_MODELS_DIR");
+        let prev_env = std::env::var_os("TOK_WHISPER_MODEL");
+        let prev_mac = std::env::var_os("TOK_MACWHISPER_MODELS_DIR");
+        std::env::set_var("TOK_MODELS_DIR", &cache);
+        std::env::remove_var("TOK_WHISPER_MODEL");
+        std::env::set_var("TOK_MACWHISPER_MODELS_DIR", root.join("none"));
+        let mut settings = LailaisaySettings::default();
+        let fresh = resolve_with_bundled(&settings, bundled);
+        settings.selected_whisper_model = Some(backup.to_string_lossy().into_owned());
+        let explicit = resolve_with_bundled(&settings, bundled);
+        let full = cache.join(COHERE_Q8.filename);
+        settings.selected_whisper_model = Some(full.to_string_lossy().into_owned());
+        let missing = resolve_with_bundled(&settings, bundled);
+        std::fs::write(&full, b"truncated").unwrap();
+        let truncated = resolve_with_bundled(&settings, bundled);
+        let wrong_hash = verify_download(&COHERE_Q8, &full);
+        let local = cache.join("ggml-small.bin");
+        std::fs::write(&local, b"local").unwrap();
+        let installed = resolve_with_bundled(&settings, bundled);
+        restore_env("TOK_MODELS_DIR", prev_dir);
+        restore_env("TOK_WHISPER_MODEL", prev_env);
+        restore_env("TOK_MACWHISPER_MODELS_DIR", prev_mac);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(fresh, None, "fresh install must choose a model");
+        assert_eq!(explicit, Some(backup.clone()));
+        assert_eq!(missing, Some(backup.clone()));
+        assert_eq!(truncated, Some(backup));
+        assert!(wrong_hash.unwrap_err().contains("驗證失敗"));
+        assert_eq!(installed, Some(local));
+        assert_eq!(settings.selected_whisper_model.as_deref(), full.to_str());
+    }
+
+    #[test]
+    fn curl_download_replaces_only_verified_files_under_unicode_paths() {
+        // Serve an in-memory fixture on loopback. No network or model repository needed.
+        use std::io::{BufRead, BufReader, Write};
+        let root = std::env::temp_dir().join(format!("模型 下載 {}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let dest = root.join(COHERE_Q8.filename);
+        std::fs::write(&dest, b"old").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/model", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().take(4) {
+                let mut stream = stream.unwrap();
+                let mut lines = BufReader::new(&stream).lines().map_while(Result::ok);
+                let request = lines.next().unwrap();
+                for _ in lines.take_while(|line| !line.is_empty()) {}
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+                if request.starts_with("GET ") {
+                    stream.write_all(b"GGUF").unwrap();
+                }
+            }
+        });
+        let bad_hash = CatalogEntry {
+            min_bytes: 4,
+            ..COHERE_Q8
+        };
+        let err = download_to(&bad_hash, &url, &dest, &mut |_| {}).unwrap_err();
+        assert!(err.contains("驗證失敗"), "{err}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            1,
+            "failed partial left behind"
+        );
+        let small = CatalogEntry {
+            min_bytes: 4,
+            ..*catalog_by_id("small").unwrap()
+        };
+        let mut progress = Vec::new();
+        download_to(&small, &url, &dest, &mut |tick| progress.push(tick)).unwrap();
+        server.join().unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"GGUF");
+        assert_eq!(
+            progress.last(),
+            Some(&DownloadProgress {
+                done: 4,
+                total: Some(4)
+            })
+        );
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -937,6 +1241,9 @@ mod tests {
             "https://huggingface.co/handy-computer/Breeze-ASR-25-gguf/resolve/main/Breeze-ASR-25-Q8_0.gguf"
         );
         let visible_has_breeze = visible_catalog().any(|e| e.id == "breeze-asr-25-q4");
-        assert_eq!(visible_has_breeze, lailaisay_stt::transcribe_cpp_supported());
+        assert_eq!(
+            visible_has_breeze,
+            lailaisay_stt::transcribe_cpp_supported()
+        );
     }
 }

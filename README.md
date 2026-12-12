@@ -10,9 +10,9 @@ Press-and-hold a hotkey to transcribe your voice locally and paste the result wh
 
 - **完全本機語音辨識**：錄音與文字辨識在你的電腦上完成，不需要帳號，無追蹤或分析。
 - **多引擎與模型自由切換**：
-  - **Cohere Transcribe 2.0 準確模式**（macOS 預設推薦）使用完整版 Q8，約 2.4 GB。需要較高準確度時，建議保留這個選項。
-  - **Cohere Transcribe 2.0 極速模式**（macOS 選用）使用 [Nano Q8](https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf)，約 528 MB。辨識較快，錯字可能較多。兩個模式都透過 `transcribe.cpp` 在本機執行。
-  - **Qwen3-ASR（1.7B Q4 / 0.6B Q8）**：速度快、台灣中文與中英夾雜表現優秀，記憶體較省；可在設定中切換。
+  - **準確模式**是 macOS 與 Windows 首次設定的推薦選項，使用 Cohere Transcribe 2.0 完整版 Q8，約 2.4 GB。
+  - **極速模式**在兩個平台都可選用，使用 [Nano Q8](https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf)，約 528 MB。實際速度依硬體而異，錯字可能較多。兩個模式都透過 `transcribe.cpp` 在本機執行。
+  - **Qwen3-ASR（1.7B Q4 / 0.6B Q8，macOS 選用）**：速度快、台灣中文與中英夾雜表現優秀，記憶體較省；可在設定中切換。
   - **Breeze-ASR-25（MediaTek Research，Apache 2.0，macOS 選用）**：針對台灣華語與中英混講微調的 GGUF 模型。
   - **Whisper（tiny / base / small / medium / large-v3 / large-v3-turbo）**：跨平台通用；macOS 使用 Metal，Windows 自動偵測 Vulkan GPU 並在需要時無縫回退至 AVX2 / CPU。
 - **靜音防護與高精準音訊管線**：前置緩衝防吃字、尾音保留、純 Rust 語音活動偵測（VAD）避免按鍵停頓時誤把提示字庫傾倒出來，並支援低信心片段的 Beam Search 二次確認。
@@ -35,7 +35,9 @@ Press-and-hold a hotkey to transcribe your voice locally and paste the result wh
 
 ### Windows
 
-- 執行安裝檔 `lailaisay-Setup-<版本>.<建置序號>-x64.exe`（不需系統管理員權限，安裝於 `%LOCALAPPDATA%\Programs\lailaisay`），或解壓縮可攜版 ZIP 後執行 `lailaisay-app.exe`。Windows 版使用 Whisper，目前沒有 Nano Q8 極速模式。
+- 執行安裝檔 `lailaisay-Setup-<版本>.<建置序號>-x64.exe`（不需系統管理員權限，安裝於 `%LOCALAPPDATA%\Programs\lailaisay`），或完整解壓縮免安裝版 ZIP 後執行 `lailaisay-app.exe`。
+- 在「設定 → 語音模型」下載「準確模式」或「極速模式」，選取後按「儲存設定」。升級會保留原本的模型選擇。想離線開始可直接選「Whisper 備援」。
+- 若 Cohere 的 GPU 和 CPU 辨識都失敗，程式會用同一段錄音嘗試本機 Whisper，最後可用內建的多語言 Whisper Tiny（約 32 MB）。「語音模型」會顯示實際使用的引擎。
 - 系統匣提供**開啟設定**、**修正上一句並學習…**與**結束 lailaisay**。預設按住 `Win+Shift+Space` 說話、放開後自動貼上（可在設定改為 `Ctrl+Shift+Space`）。
 - 完整說明見 [`rust/WINDOWS.md`](rust/WINDOWS.md)。
 

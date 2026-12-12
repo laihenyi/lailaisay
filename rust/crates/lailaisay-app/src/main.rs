@@ -18,7 +18,7 @@ use lailaisay_app::{
     disable_llm_for_once, find_sample_wav, load_app_context, open_backend_kind, run_text_pipeline,
 };
 use lailaisay_core::{settings_path, whisper_decode_language, LailaisaySettings};
-use lailaisay_stt::{open_auto, BackendKind, Transcript};
+use lailaisay_stt::{BackendKind, Transcript};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -181,7 +181,10 @@ fn run_once(args: Args) -> Result<()> {
                         wav.display(),
                         settings_path().display()
                     );
-                    let stt = open_auto(args.model.as_deref(), sidecar)?;
+                    let model = args.model;
+                    #[cfg(all(windows, feature = "windows-cohere"))]
+                    let model = model.or_else(|| lailaisay_app::models::resolve_whisper_model(&ctx.settings));
+                    let stt = lailaisay_app::pipeline::open_auto_stt(model.as_deref(), sidecar)?;
                     let lang = whisper_decode_language(&ctx.settings);
                     let transcript = stt.transcribe_wav(&wav, lang.as_deref(), None)?;
                     let out = run_text_pipeline(&transcript, &ctx, do_paste).await?;

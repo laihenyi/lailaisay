@@ -86,7 +86,14 @@ impl SettingsForm {
         );
         note(ui, &format!("快捷鍵：{}", view.hotkey_label));
         ui.add_space(8.0);
-        note(ui, "步驟：選擇語音模型 → 開啟系統權限 → 說一句話試用。");
+        if view.platform == Platform::Windows {
+            note(
+                ui,
+                "選擇語音模型後，說一句話試用。請允許桌面應用程式使用麥克風。",
+            );
+        } else {
+            note(ui, "步驟：選擇語音模型 → 開啟系統權限 → 說一句話試用。");
+        }
         ui.add_space(12.0);
         if primary_button(ui, "開始設定", true).clicked() {
             return OnboardingAction::Next;
@@ -99,17 +106,20 @@ impl SettingsForm {
         pane_heading(
             ui,
             "選擇語音模型",
-            "語音在本機辨識，模型需要先下載一次，之後不用網路。",
+            "語音在本機辨識。下載模型後可離線使用，也可以直接使用已有的模型。",
         );
         ui.add_enabled_ui(!self.downloading, |ui| {
             for entry in onboarding::model_choices() {
-                if ui
-                    .selectable_label(
-                        self.selected_catalog_id == entry.id,
-                        catalog_row_label(entry),
-                    )
-                    .clicked()
-                {
+                let choice = ui.selectable_label(
+                    self.selected_catalog_id == entry.id,
+                    catalog_row_label(entry),
+                );
+                let _ = ui.interact(
+                    choice.rect,
+                    Id::new(("onboarding_model", entry.id)),
+                    Sense::hover(),
+                );
+                if choice.clicked() {
                     self.selected_catalog_id = entry.id.to_string();
                 }
             }
@@ -117,15 +127,20 @@ impl SettingsForm {
         if self.selected_catalog_id == COHERE_NANO_Q8.id {
             note(ui, NANO_MODE_NOTE);
         }
+        if view.platform == Platform::Windows && lailaisay_stt::cohere_supported() {
+            note(ui, WHISPER_FALLBACK_NOTE);
+        }
         ui.add_space(8.0);
         let can_download = !self.downloading && self.catalog_entry().is_some();
-        let label = if self.downloading { "下載中…" } else { "下載並使用" };
+        let label = if self.downloading {
+            "下載中…"
+        } else {
+            "下載並使用"
+        };
         if primary_button(ui, label, can_download).clicked() {
             action = OnboardingAction::Download;
         }
-        if !self.download_message.is_empty() {
-            note(ui, &self.download_message);
-        }
+        download_status(ui, &self.download_message);
         download_progress_bar(ui, self.download_progress);
         if !view.stt_warning.is_empty() {
             danger_note(ui, view.stt_warning);
@@ -146,7 +161,23 @@ impl SettingsForm {
         if !self.local_models.is_empty() {
             ui.add_space(12.0);
             note(ui, "沒有網路？可以直接使用電腦上已有的模型：");
-            for model in self.local_models.iter().take(4) {
+            if let Some(backup) = self
+                .local_models
+                .iter()
+                .find(|m| m.source == ModelSource::Bundled)
+            {
+                let button = ghost_button(ui, "使用內建 Whisper 備援（免下載）");
+                let _ = ui.interact(button.rect, Id::new("onboarding_backup"), Sense::hover());
+                if button.clicked() {
+                    action = OnboardingAction::UseModel(backup.path.to_string_lossy().into_owned());
+                }
+            }
+            for model in self
+                .local_models
+                .iter()
+                .filter(|m| m.source != ModelSource::Bundled)
+                .take(4)
+            {
                 let text = format!("使用已有的模型：{}", friendly_model_label(model));
                 if ghost_button(ui, &text).clicked() {
                     action = OnboardingAction::UseModel(model.path.to_string_lossy().into_owned());
@@ -208,18 +239,27 @@ impl SettingsForm {
             ),
         );
         paint_status_strip(ui, view.status, "");
+        if !view.stt_warning.is_empty() {
+            danger_note(ui, view.stt_warning);
+        }
         ui.add_space(8.0);
         show_readonly_block(ui, view.last_final, "辨識結果會顯示在這裡");
         let mut action = OnboardingAction::None;
         if !view.hotkey_live {
-            danger_note(ui, "快捷鍵尚未啟用，請先確認系統權限，必要時重新啟動 lailaisay。");
+            danger_note(
+                ui,
+                "快捷鍵尚未啟用，請先確認系統權限，必要時重新啟動 lailaisay。",
+            );
             if view.platform == Platform::MacDeveloperId
                 && primary_button(ui, "重新啟動 lailaisay", true).clicked()
             {
                 action = OnboardingAction::Relaunch;
             }
         } else if view.platform == Platform::Windows {
-            note(ui, "若沒有反應，請確認 Windows 設定中麥克風已允許桌面應用程式使用。");
+            note(
+                ui,
+                "若沒有反應，請確認 Windows 設定中麥克風已允許桌面應用程式使用。",
+            );
         }
         action
     }
@@ -298,7 +338,11 @@ mod tests {
         for (step, heading) in steps {
             let v = view(step, denied());
             let action = paint(&ctx, &mut form, &v);
-            assert_eq!(action, OnboardingAction::None, "{heading}: no click, no action");
+            assert_eq!(
+                action,
+                OnboardingAction::None,
+                "{heading}: no click, no action"
+            );
             let resp = ctx
                 .read_response(pane_heading_id(heading))
                 .unwrap_or_else(|| panic!("`{heading}` heading should paint"));
@@ -312,6 +356,54 @@ mod tests {
                 "{heading} falls off the window"
             );
         }
+    }
+
+    #[test]
+    fn windows_model_step_offers_offline_backup_without_overriding_the_recommendation() {
+        let ctx = egui::Context::default();
+        theme::apply_visuals(&ctx);
+        let mut form = SettingsForm::from_settings(&LailaisaySettings::default());
+        let backup = Path::new("語音 工具").join("ggml-tiny-q5_1.bin");
+        form.local_models = vec![FoundModel {
+            path: backup.clone(),
+            source: ModelSource::Bundled,
+        }];
+        let mut v = view(Some(Step::Model), denied());
+        v.platform = Platform::Windows;
+        let click = |form: &mut SettingsForm, id| {
+            paint(&ctx, form, &v);
+            let pos = ctx
+                .read_response(id)
+                .expect("visible model button")
+                .rect
+                .center();
+            let mut result = OnboardingAction::None;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::from(SETTINGS_INNER_SIZE),
+                )),
+                events: super::super::tests::click_events(pos),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| result = form.show_onboarding(ctx, &v));
+            result
+        };
+        paint(&ctx, &mut form, &v);
+        assert_eq!(form.selected_catalog_id, onboarding::recommended_model_id());
+        if lailaisay_stt::cohere_supported() {
+            assert_eq!(form.selected_catalog_id, COHERE_Q8.id);
+            for entry in [&COHERE_NANO_Q8, &COHERE_Q8] {
+                let choice = Id::new(("onboarding_model", entry.id));
+                assert_eq!(click(&mut form, choice), OnboardingAction::None);
+                assert_eq!(form.selected_catalog_id, entry.id);
+            }
+        }
+        assert_eq!(
+            click(&mut form, Id::new("onboarding_backup")),
+            OnboardingAction::UseModel(backup.to_string_lossy().into_owned())
+        );
+        assert_eq!(form.selected_catalog_id, onboarding::recommended_model_id());
     }
 
     #[test]

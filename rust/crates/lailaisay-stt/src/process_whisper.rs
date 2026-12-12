@@ -1,5 +1,5 @@
-//! Windows GPU faults must not terminate the tray process. Keep a resident decoder
-//! in a child process and retry the same samples on CPU after a GPU failure.
+//! Windows native decoders are isolated from the tray. A failed worker is reaped
+//! before the exact same audio is passed to the next device or backup model.
 use crate::{
     sidecar::{error, Session},
     worker_protocol::Request,
@@ -8,9 +8,61 @@ use crate::{
 use std::{
     path::{Path, PathBuf},
     process::Command,
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
     time::Duration,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Worker {
+    CohereVulkan,
+    CohereCpu,
+    WhisperVulkan,
+    WhisperAvx2,
+    WhisperCpu,
+}
+
+impl Worker {
+    fn filename(self) -> &'static str {
+        match self {
+            Self::CohereVulkan => "lailaisay-cohere-vulkan.exe",
+            Self::CohereCpu => "lailaisay-cohere-cpu.exe",
+            Self::WhisperVulkan => "lailaisay-whisper-vulkan.exe",
+            Self::WhisperAvx2 => "lailaisay-whisper-avx2.exe",
+            Self::WhisperCpu => "lailaisay-whisper-cpu.exe",
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::CohereVulkan => "Cohere GPU Vulkan",
+            Self::CohereCpu => "Cohere CPU",
+            Self::WhisperVulkan => "Whisper GPU Vulkan",
+            Self::WhisperAvx2 => "Whisper CPU AVX2",
+            Self::WhisperCpu => "Whisper CPU 相容模式",
+        }
+    }
+    fn gpu(self) -> bool {
+        matches!(self, Self::WhisperVulkan | Self::CohereVulkan)
+    }
+}
+
+struct Candidate {
+    worker: Worker,
+    executable: PathBuf,
+    model: PathBuf,
+}
+
+impl Candidate {
+    fn new(dir: &Path, worker: Worker, model: &Path) -> Self {
+        Self {
+            worker,
+            executable: dir.join(worker.filename()),
+            model: model.to_owned(),
+        }
+    }
+}
 
 struct State {
     session: Option<Session>,
@@ -20,10 +72,17 @@ struct State {
 }
 
 pub struct ProcessTranscriber {
-    model: PathBuf,
-    candidates: Vec<(&'static str, PathBuf)>,
+    candidates: Vec<Candidate>,
     state: Mutex<State>,
     note: Mutex<String>,
+    fallback: AtomicBool,
+}
+
+fn app_dir() -> Result<PathBuf> {
+    std::env::current_exe()?
+        .parent()
+        .map(Path::to_owned)
+        .ok_or_else(|| error("application directory missing"))
 }
 
 /// Runtime CPU checks include OS support for the vector register state.
@@ -40,31 +99,77 @@ pub fn cpu_supports_avx2() -> bool {
     }
 }
 
+fn add_whisper(candidates: &mut Vec<Candidate>, dir: &Path, model: &Path) {
+    candidates.push(Candidate::new(dir, Worker::WhisperVulkan, model));
+    if cpu_supports_avx2() {
+        candidates.push(Candidate::new(dir, Worker::WhisperAvx2, model));
+    }
+    candidates.push(Candidate::new(dir, Worker::WhisperCpu, model));
+}
+
 impl ProcessTranscriber {
     pub fn load(model: &Path) -> Result<Self> {
+        Self::load_whisper(model, None)
+    }
+
+    pub fn load_whisper(model: &Path, backup: Option<&Path>) -> Result<Self> {
+        Self::whisper_in(&app_dir()?, model, backup)
+    }
+
+    fn whisper_in(dir: &Path, model: &Path, backup: Option<&Path>) -> Result<Self> {
         if !model.is_file() {
             return Err(error(format!("model missing: {}", model.display())));
         }
-        let exe = std::env::current_exe()?;
-        let dir = exe
-            .parent()
-            .ok_or_else(|| error("application directory missing"))?;
-        let mut candidates = vec![("GPU Vulkan", dir.join("lailaisay-whisper-vulkan.exe"))];
-        if cpu_supports_avx2() {
-            candidates.push(("CPU AVX2", dir.join("lailaisay-whisper-avx2.exe")));
-        }
-        candidates.push(("CPU 相容模式", dir.join("lailaisay-whisper-cpu.exe")));
-        if !candidates.last().unwrap().1.is_file() {
+        if !dir.join(Worker::WhisperCpu.filename()).is_file() {
             return Err(error(
                 "缺少 lailaisay-whisper-cpu.exe，請解壓縮完整 lailaisay 套件",
             ));
         }
-        eprintln!(
-            "[lailaisay-stt] auto device selection; CPU AVX2/FMA/F16C={}",
-            cpu_supports_avx2()
-        );
-        Ok(Self {
-            model: model.to_owned(),
+        let mut candidates = Vec::new();
+        add_whisper(&mut candidates, dir, model);
+        if let Some(path) =
+            backup.filter(|p| *p != model && p.is_file() && !crate::is_transcribe_cpp_model(p))
+        {
+            add_whisper(&mut candidates, dir, path);
+        }
+        Ok(Self::new(candidates))
+    }
+
+    pub fn load_cohere(model: &Path, backups: &[PathBuf]) -> Result<Self> {
+        Self::cohere_in(&app_dir()?, model, backups)
+    }
+
+    fn cohere_in(dir: &Path, model: &Path, backups: &[PathBuf]) -> Result<Self> {
+        if !crate::is_cohere_transcribe_gguf_model(model) {
+            return Err(error("expected a Cohere Transcribe model"));
+        }
+        let mut candidates = vec![
+            Candidate::new(dir, Worker::CohereVulkan, model),
+            Candidate::new(dir, Worker::CohereCpu, model),
+        ];
+        for path in backups {
+            if path.is_file()
+                && !crate::is_transcribe_cpp_model(path)
+                && !candidates.iter().any(|c| c.model == *path)
+            {
+                add_whisper(&mut candidates, dir, path);
+            }
+        }
+        if !model.is_file() && candidates.len() == 2 {
+            return Err(error(
+                "找不到 Cohere 模型或可用的 Whisper 備援，請重新下載模型。",
+            ));
+        }
+        Ok(Self::new(candidates))
+    }
+
+    fn new(candidates: Vec<Candidate>) -> Self {
+        let engine = match candidates[0].worker {
+            Worker::CohereVulkan | Worker::CohereCpu => "Cohere",
+            _ => "Whisper",
+        };
+        let initial = format!("{engine} · 首次辨識偵測 GPU，無法使用時改用 CPU");
+        Self {
             candidates,
             state: Mutex::new(State {
                 session: None,
@@ -72,14 +177,18 @@ impl ProcessTranscriber {
                 active: 0,
                 failures: Vec::new(),
             }),
-            note: Mutex::new("自動：首次辨識偵測 GPU；不可用時改用 CPU".into()),
-        })
+            note: Mutex::new(initial),
+            fallback: AtomicBool::new(false),
+        }
     }
 }
 
 impl Transcriber for ProcessTranscriber {
     fn device_note(&self) -> Option<String> {
         self.note.lock().ok().map(|s| s.clone())
+    }
+    fn using_fallback_model(&self) -> bool {
+        self.fallback.load(Ordering::Relaxed)
     }
     fn transcribe_pcm16k(
         &self,
@@ -107,6 +216,8 @@ impl Transcriber for ProcessTranscriber {
             samples: samples.to_vec(),
             language: opts.language.map(str::to_owned),
             prompt: opts.initial_prompt.map(str::to_owned),
+            user_prompt: opts.user_prompt.map(str::to_owned),
+            vocabulary: opts.vocabulary.to_owned(),
             allow_beam_rescore: opts.allow_beam_rescore.then_some(true),
         })
         .map_err(error)?;
@@ -115,15 +226,19 @@ impl Transcriber for ProcessTranscriber {
             if state.session.is_none() {
                 if state.next >= self.candidates.len() {
                     let note = format!(
-                        "辨識引擎皆失敗：{}。請重新載入模型後重試。",
+                        "辨識引擎皆失敗：{}。請檢查模型後重試。",
                         state.failures.join("；")
                     );
+                    // End this request, but allow a corrected installation to recover on the next one.
+                    state.next = 0;
+                    state.failures.clear();
                     *self.note.lock().map_err(error)? = note.clone();
                     return Err(error(note));
                 }
                 state.active = state.next;
                 state.next += 1;
-                let (label, path) = &self.candidates[state.active];
+                let candidate = &self.candidates[state.active];
+                let label = candidate.worker.label();
                 *self.note.lock().map_err(error)? = format!(
                     "正在嘗試 {label}{}",
                     if state.failures.is_empty() {
@@ -133,7 +248,11 @@ impl Transcriber for ProcessTranscriber {
                     }
                 );
                 eprintln!("[lailaisay-stt] trying {label}");
-                match Session::start(Command::new(path).arg(&self.model)) {
+                if !candidate.model.is_file() {
+                    state.failures.push(format!("{label}: 找不到模型"));
+                    continue;
+                }
+                match Session::start(Command::new(&candidate.executable).arg(&candidate.model)) {
                     Ok(session) => state.session = Some(session),
                     Err(e) => {
                         eprintln!("[lailaisay-stt] {label} unavailable: {e}; trying next backend");
@@ -142,22 +261,36 @@ impl Transcriber for ProcessTranscriber {
                     }
                 }
             }
-            let gpu = self.candidates[state.active].0 == "GPU Vulkan";
-            let timeout = Duration::from_secs(if gpu { 120 } else { 600 });
-            let label = self.candidates[state.active].0;
+            let candidate = &self.candidates[state.active];
+            let timeout = Duration::from_secs(if candidate.worker.gpu() { 120 } else { 600 });
+            let label = candidate.worker.label();
             let session = state.session.as_mut().unwrap();
             match session.transcribe(&request, timeout) {
                 Ok(t) => {
+                    let fallback = candidate.model != self.candidates[0].model;
+                    self.fallback.store(fallback, Ordering::Relaxed);
                     let mut note = format!("{label} · {}", session.device);
-                    if !state.failures.is_empty() {
-                        note.push_str(&format!("；已回退：{}。可更新顯示卡驅動後重啟重試 GPU；CPU 較慢可改用 base/tiny。", state.failures.join("；")));
+                    if fallback {
+                        let name = candidate
+                            .model
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy();
+                        let primary =
+                            if crate::is_cohere_transcribe_gguf_model(&self.candidates[0].model) {
+                                "Cohere"
+                            } else {
+                                "原選用的 Whisper 模型"
+                            };
+                        note = format!("{primary} 無法辨識，已回退至 {label}（{name}）");
+                    } else if !state.failures.is_empty() {
+                        note.push_str(" · GPU 或加速模式不可用，已回退至相容裝置");
                     }
                     eprintln!("[lailaisay-stt] {note}");
                     *self.note.lock().map_err(error)? = note;
                     return Ok(t);
                 }
                 Err(e) => {
-                    let label = self.candidates[state.active].0;
                     eprintln!("[lailaisay-stt] {label} inference failed: {e}; retrying same audio on next backend");
                     state.failures.push(format!("{label}: {e}"));
                     state.session = None; // Kill and reap before allocating the next model.
@@ -178,17 +311,21 @@ mod tests {
         path
     }
     fn transcriber(model: PathBuf, candidates: Vec<(&'static str, PathBuf)>) -> ProcessTranscriber {
-        ProcessTranscriber {
-            model,
-            candidates,
-            state: Mutex::new(State {
-                session: None,
-                next: 0,
-                active: 0,
-                failures: vec![],
-            }),
-            note: Mutex::new(String::new()),
-        }
+        std::fs::write(&model, b"fixture").unwrap();
+        ProcessTranscriber::new(
+            candidates
+                .into_iter()
+                .map(|(label, executable)| Candidate {
+                    worker: if label == "GPU Vulkan" {
+                        Worker::WhisperVulkan
+                    } else {
+                        Worker::WhisperCpu
+                    },
+                    executable,
+                    model: model.clone(),
+                })
+                .collect(),
+        )
     }
     const CPU: &str = r#"echo '{"Ready":{"device":"CPU fixture"}}'
 while IFS= read -r line; do
@@ -244,6 +381,136 @@ done"#;
         );
     }
     #[test]
+    fn cohere_gpu_exit_reuses_audio_on_cpu_before_whisper_and_keeps_silence_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let model = dir.join("cohere-transcribe-2.0-nano-Q8_0.gguf");
+        let backup = dir.join("ggml-tiny-q5_1.bin");
+        std::fs::write(&model, b"nano").unwrap();
+        std::fs::write(&backup, b"backup").unwrap();
+        script(
+            dir,
+            Worker::CohereVulkan.filename(),
+            r#"echo '{"Ready":{"device":"Vulkan"}}'
+read -r line
+printf %s "$line" > "$1.gpu"
+exit 7"#,
+        );
+        script(
+            dir,
+            Worker::CohereCpu.filename(),
+            r#"echo '{"Ready":{"device":"Nano"}}'
+while IFS= read -r line; do
+  printf %s "$line" > "$1.cpu"
+  echo '{"Transcript":{"text":"","language":"zh","segments":[]}}'
+done"#,
+        );
+        script(dir, Worker::WhisperCpu.filename(), CPU);
+        let stt = ProcessTranscriber::cohere_in(dir, &model, &[backup]).unwrap();
+        let t = stt
+            .transcribe_pcm16k(&[0.0, 0.0], Some("zh"), None)
+            .unwrap();
+        assert!(t.text.is_empty(), "silence must not trigger Whisper");
+        assert!(!stt.using_fallback_model());
+        assert!(stt.device_note().unwrap().contains("Cohere CPU"));
+        assert_eq!(
+            std::fs::read(model.with_extension("gguf.gpu")).unwrap(),
+            std::fs::read(model.with_extension("gguf.cpu")).unwrap()
+        );
+    }
+
+    #[test]
+    fn cohere_failure_preserves_request_and_switches_to_bundled_whisper_if_local_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("語音 模型");
+        std::fs::create_dir(&dir).unwrap();
+        let model = dir.join("cohere-transcribe-2.0-Q8_0.gguf");
+        let local = dir.join("ggml-small.bin");
+        let bundled = dir.join("ggml-tiny-q5_1.bin");
+        for p in [&model, &local, &bundled] {
+            std::fs::write(p, b"fixture").unwrap();
+        }
+        script(
+            &dir,
+            Worker::CohereCpu.filename(),
+            r#"echo '{"Ready":{"device":"CPU"}}'
+read -r line
+printf %s "$line" > "$1.request"
+echo '{"Error":"model inference error"}'"#,
+        );
+        let whisper = format!(
+            r#"echo "$1" >> "$(dirname "$1")/opened"
+case "$1" in *small.bin) echo '{{"Error":"broken file"}}'; exit 1;; esac
+{}"#,
+            CPU.replace("  echo", "  printf %s \"$line\" > \"$1.request\"\n  echo")
+        );
+        script(&dir, Worker::WhisperCpu.filename(), &whisper);
+        let stt = ProcessTranscriber::cohere_in(
+            &dir,
+            &model,
+            &[
+                local.clone(),
+                model.clone(),
+                bundled.clone(),
+                bundled.clone(),
+            ],
+        )
+        .unwrap();
+        let vocab = ["測試".to_owned()];
+        let opts = crate::TranscribeOptions {
+            language: Some("zh"),
+            initial_prompt: Some("數字"),
+            user_prompt: Some("台灣"),
+            vocabulary: &vocab,
+            allow_beam_rescore: true,
+        };
+        for _ in 0..2 {
+            let t = stt.transcribe_pcm16k_with(&[0.25, 0.5], &opts).unwrap();
+            assert_eq!(t.text, "一二三");
+            assert!(stt.using_fallback_model());
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.join("opened")).unwrap(),
+            format!("{}\n{}\n", local.display(), bundled.display())
+        );
+        let actual = std::fs::read(bundled.with_extension("bin.request")).unwrap();
+        assert_eq!(
+            std::fs::read(model.with_extension("gguf.request")).unwrap(),
+            actual
+        );
+        let forwarded: Request = serde_json::from_slice(&actual).unwrap();
+        assert_eq!(forwarded.samples, [0.25, 0.5]);
+        assert_eq!(forwarded.prompt.as_deref(), Some("數字"));
+        assert_eq!(forwarded.user_prompt.as_deref(), Some("台灣"));
+        assert_eq!(forwarded.vocabulary, vocab);
+        assert_eq!(forwarded.allow_beam_rescore, Some(true));
+        assert!(stt.device_note().unwrap().contains("ggml-tiny-q5_1.bin"));
+    }
+
+    #[test]
+    fn no_cohere_workers_uses_local_whisper_without_modifying_primary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let model = dir.join("cohere-transcribe-2.0-Q8_0.gguf");
+        let local = dir.join("ggml-small.bin");
+        std::fs::write(&model, b"full").unwrap();
+        std::fs::write(&local, b"small").unwrap();
+        script(dir, Worker::WhisperCpu.filename(), CPU);
+        let stt = ProcessTranscriber::cohere_in(dir, &model, &[local]).unwrap();
+        assert_eq!(
+            stt.transcribe_pcm16k(&[0.2], None, None).unwrap().text,
+            "一二三"
+        );
+        assert!(stt.device_note().unwrap().contains("ggml-small.bin"));
+        assert_eq!(std::fs::read(&model).unwrap(), b"full");
+        assert!(
+            ProcessTranscriber::cohere_in(dir, &dir.join("Qwen3-ASR-1.7B-Q8_0.gguf"), &[]).is_err()
+        );
+        std::fs::remove_file(model.clone()).unwrap();
+        assert!(ProcessTranscriber::cohere_in(dir, &model, &[]).is_err());
+    }
+
+    #[test]
     fn worker_timeout_is_bounded_and_drop_reaps_child() {
         let dir = tempfile::tempdir().unwrap();
         let hung = script(
@@ -263,6 +530,34 @@ done"#;
         let stt = transcriber(dir.path().join("model"), vec![("CPU", broken)]);
         assert!(stt.transcribe_pcm16k(&[0.1], None, None).is_err());
         assert!(stt.device_note().unwrap().contains("皆失敗"));
+        script(dir.path(), "broken", CPU);
+        assert_eq!(
+            stt.transcribe_pcm16k(&[0.1], None, None).unwrap().text,
+            "一二三"
+        );
+    }
+
+    #[test]
+    fn missing_primary_and_damaged_local_whisper_still_reach_bundled_tiny() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let local = dir.join("ggml-small.bin");
+        let tiny = dir.join("ggml-tiny-q5_1.bin");
+        std::fs::write(&local, b"broken").unwrap();
+        std::fs::write(&tiny, b"fixture").unwrap();
+        script(
+            dir,
+            Worker::WhisperCpu.filename(),
+            &format!("case \"$1\" in *small.bin) exit 1;; esac\n{CPU}"),
+        );
+        let stt = ProcessTranscriber::whisper_in(dir, &local, Some(&tiny)).unwrap();
+        assert_eq!(
+            stt.transcribe_pcm16k(&[0.5], None, None).unwrap().text,
+            "一二三"
+        );
+        assert!(stt.using_fallback_model());
+        let note = stt.device_note().unwrap();
+        assert!(note.contains("ggml-tiny-q5_1.bin") && !note.contains("Cohere"));
     }
 
     #[test]

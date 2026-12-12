@@ -5,7 +5,7 @@
 | 管道 | 候選檔案 | 必要檢查 |
 | --- | --- | --- |
 | Mac App Store | `app-store/lailaisay.pkg` 與 SHA-256 | 通用版、沙盒、安裝程式簽章、描述檔、商店中英文與審核說明 |
-| Windows x64 | `windows/` 內的 Setup EXE、免安裝 ZIP 及兩份 SHA-256 | 同一工作流程、版本與提交，安裝、升級、資料保留、實際推論及解除安裝 |
+| Windows x64 | `windows/` 內的 Setup EXE、免安裝 ZIP 及兩份 SHA-256 | 同一工作流程、版本與提交，安裝、升級、資料保留、準確與極速模式實際辨識、Whisper 備援及解除安裝 |
 | GitHub 公開版 | `github/` 內的 Mac 公證 ZIP、上述兩個 Windows 檔及三份 SHA-256 | 通用版、一般解壓簽章、Apple 公證票證、Gatekeeper、六檔白名單 |
 
 ## 準備候選版
@@ -24,6 +24,7 @@ cargo test --locked --workspace --features lailaisay-stt/process-whisper
 ```
 
 4. 取得推送授權後，把候選提交推到 `release/<版本>-<Mac 建置號>`。現有 [rust 工作流程](.github/workflows/rust.yml) 會建置及測試。須等同一提交的 `test`、`macos`、`windows` 全部成功。Windows 單獨重跑或 PR 合併測試的結果無法代替整套驗證。
+   Windows 要用同一段測試錄音核對兩個 Cohere 模型的引擎紀錄，再用損壞的模型驗證 Whisper 備援。兩個安裝格式均須含 5 個辨識程序、內建多語言 Tiny 與授權。完整與 Nano Q8 權重只在使用時下載。
 5. 在乾淨的候選提交上執行 `mac`。它會在 `dist/release-builds/<完整提交碼>/` 下分別建置兩個 universal2 App，執行 `sh scripts/check_fastlane_tests.sh` 及 `fastlane mac verify_package`。可與 CI 同時執行。
 6. 取得 Apple 公證授權後，設定 `NOTARYTOOL_PROFILE` 或[公證腳本](rust/scripts/notarize-macos.sh)列出的三個 API 金鑰環境變數，再執行 `notarize`。只會送出 Developer ID 版。已送出時先查狀態，避免重送。
 7. 取得完整 CI 的 run ID，執行 `assemble` 及 `verify`。檢查通過才會建立整套目錄。已完成的同版產物不會被覆蓋，重驗時直接用 `verify`。

@@ -8,7 +8,64 @@ pub struct Request {
     pub language: Option<String>,
     pub prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vocabulary: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_beam_rescore: Option<bool>,
+}
+
+/// Both worker families use identical framing and exit as soon as the tray process closes its pipe.
+#[cfg(any(feature = "cohere-worker", feature = "whisper"))]
+pub fn serve<T: crate::Transcriber>(
+    load: impl FnOnce(&std::path::Path) -> Result<(T, String), Box<dyn std::error::Error>>,
+) {
+    use std::io::{BufRead, Write};
+    fn emit(reply: Reply) -> std::io::Result<()> {
+        let mut out = std::io::stdout().lock();
+        serde_json::to_writer(&mut out, &reply)?;
+        writeln!(out)?;
+        out.flush()
+    }
+
+    let run = || -> Result<(), Box<dyn std::error::Error>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lock().lines() {
+                if tx.send(line).is_err() {
+                    return;
+                }
+            }
+            // Also stop during native inference so GPU allocations cannot be orphaned.
+            std::process::exit(0);
+        });
+        let model = std::env::args_os().nth(1).ok_or("model path missing")?;
+        let (stt, device) = load(std::path::Path::new(&model))?;
+        emit(Reply::Ready { device })?;
+        for line in rx {
+            let request: Request = serde_json::from_str(&line?)?;
+            let result = stt.transcribe_pcm16k_with(
+                &request.samples,
+                &crate::TranscribeOptions {
+                    language: request.language.as_deref(),
+                    initial_prompt: request.prompt.as_deref(),
+                    user_prompt: request.user_prompt.as_deref(),
+                    vocabulary: &request.vocabulary,
+                    allow_beam_rescore: request.allow_beam_rescore.unwrap_or(false),
+                },
+            );
+            emit(match result {
+                Ok(t) => t.into(),
+                Err(e) => Reply::Error(e.to_string()),
+            })?;
+        }
+        Ok(())
+    };
+    if let Err(e) = run() {
+        eprintln!("[lailaisay-worker] {e}");
+        let _ = emit(Reply::Error(e.to_string()));
+        std::process::exit(1);
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -81,11 +138,7 @@ impl Reply {
                     .map(|(i, (text, start, end))| {
                         let seg = lailaisay_core::TranscriptionSegment::new(text, start, end);
                         if let Some(c) = segment_confidence.get(i) {
-                            seg.with_confidence(
-                                c.mean_prob,
-                                c.min_prob,
-                                c.uncertain_spans.clone(),
-                            )
+                            seg.with_confidence(c.mean_prob, c.min_prob, c.uncertain_spans.clone())
                         } else {
                             seg
                         }

@@ -217,7 +217,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # Build an isolated Vulkan worker plus runtime-selected CPU workers.
+  # Keep transcribe.cpp and whisper.cpp in separate CPU and Vulkan processes.
   windows:
     runs-on: windows-latest
     defaults:
@@ -244,7 +244,8 @@ jobs:
           # This temporary installer is never executed or published.
           $fixture = Join-Path $env:RUNNER_TEMP 'lailaisay Installer Layout'
           New-Item -ItemType Directory -Force $fixture | Out-Null
-          foreach ($file in @('lailaisay-app.exe', 'lailaisay-whisper-cpu.exe', 'lailaisay-whisper-avx2.exe', 'lailaisay-whisper-vulkan.exe', 'lailaisay-diagnostics.cmd')) {
+          . ./scripts/windows-speech-payload.ps1
+          foreach ($file in ($speechPayload + @('lailaisay-app.exe', 'lailaisay-diagnostics.cmd'))) {
             'layout-only fixture' | Set-Content (Join-Path $fixture $file)
           }
           Copy-Item ../LICENSE (Join-Path $fixture 'LICENSE')
@@ -260,6 +261,11 @@ jobs:
         run: cargo test -p lailaisay-paste --lib
       - name: lailaisay-app tests (tray hide-to-tray + host)
         run: cargo test -p lailaisay-app --lib
+      - name: Windows model selector and download tests
+        shell: pwsh
+        run: |
+          $env:CMAKE_PROJECT_INCLUDE = (Resolve-Path cmake/windows-portable.cmake).Path
+          cargo test --locked -p lailaisay-app --lib --features windows-cohere
       - name: Install Vulkan build SDK
         uses: humbletim/install-vulkan-sdk@30ba978f977e81b72d091fc8888feb1fb26f9aff # v1.2
         with:
@@ -325,6 +331,14 @@ jobs:
           Write-Output $text
           if ($p.ExitCode -ne 0) { throw "Whisper exited with $($p.ExitCode)" }
           if ($text -notmatch "country") { throw "Expected speech was not transcribed" }
+      - name: Download and verify both Q8 models through the Windows catalog
+        shell: pwsh
+        timeout-minutes: 25
+        run: |
+          $env:CMAKE_PROJECT_INCLUDE = (Resolve-Path cmake/windows-portable.cmake).Path
+          cargo test --locked -p lailaisay-app --features windows-cohere --test windows_cohere_download -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'Catalog download test failed' }
+          if (-not (Test-Path "$env:RUNNER_TEMP/Cohere 語音測試/cohere-transcribe-2.0-nano-Q8_0.gguf")) { throw 'Missing catalog fixture' }
       - name: Package portable Windows release
         shell: pwsh
         run: |
@@ -337,6 +351,10 @@ jobs:
           if ($info.version -ne $expected -or $info.commit -ne $env:GITHUB_SHA) { throw "Portable build identity mismatch" }
           $hash = (Get-FileHash dist/windows/lailaisay-windows.zip -Algorithm SHA256).Hash.ToLowerInvariant()
           if ((Get-Content dist/windows/lailaisay-windows.zip.sha256 -Raw) -cne "$hash  lailaisay-windows.zip`n") { throw "Portable checksum or line ending mismatch" }
+      - name: Real full Q8, Nano Q8 and offline Whisper fallback in the portable app
+        timeout-minutes: 25
+        shell: pwsh
+        run: python -X utf8 scripts/test_windows_cohere.py --app dist/windows/lailaisay/lailaisay-app.exe --assets "$env:RUNNER_TEMP"
       - name: Upload Windows portable app
         uses: actions/upload-artifact@v4
         with:
@@ -357,7 +375,7 @@ jobs:
           if ((Get-Content -LiteralPath "$file.sha256" -Raw) -cne "$hash  $name`n") { throw "Installer checksum or line ending mismatch" }
       - name: Test install, upgrade, inference and uninstall
         shell: pwsh
-        timeout-minutes: 15
+        timeout-minutes: 35
         run: ./scripts/test-windows-installer.ps1
       - name: Upload installer test logs
         if: always()

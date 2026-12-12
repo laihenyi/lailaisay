@@ -20,9 +20,9 @@ mod onboarding_ui;
 pub use onboarding_ui::{OnboardingAction, OnboardingView};
 
 use crate::models::{
-    catalog_dest, catalog_is_downloaded, friendly_model_label, list_usable_models,
-    resolve_whisper_model, usable_model_file, visible_catalog, CatalogEntry, FoundModel,
-    COHERE_NANO_Q8, COHERE_Q8,
+    bundled_whisper_model, catalog_dest, catalog_is_downloaded, friendly_model_label,
+    list_usable_models, resolve_whisper_model, supported_model, usable_model_file, visible_catalog,
+    CatalogEntry, FoundModel, ModelSource, COHERE_NANO_Q8, COHERE_Q8,
 };
 use crate::theme::{
     self, BORDER, DANGER, FG, GLASS_EDGE, GLASS_FILL, GLASS_FILL_DEEP, GLASS_HIGHLIGHT,
@@ -52,6 +52,7 @@ const SETTINGS_STATUS_H: f32 = 44.0;
 /// Footer `exact_height` when `save_message` is empty.
 const SETTINGS_FOOTER_H: f32 = 82.0;
 const NANO_MODE_NOTE: &str = "極速模式使用 Nano Q8，辨識較快，但可能多一些錯字。";
+const WHISPER_FALLBACK_NOTE: &str = "Cohere 無法使用時，自動改用本機 Whisper。";
 
 pub struct SettingsView<'a> {
     pub live_status: &'a str,
@@ -264,6 +265,13 @@ impl SettingsForm {
         // MacWhisper small after load remapped it.
         let selected_model =
             remapped_selected_whisper_model(&selected_model).unwrap_or(selected_model);
+        let saved_file = settings
+            .selected_whisper_model
+            .as_deref()
+            .and_then(|path| Path::new(path).file_name());
+        let selected_catalog_id = visible_catalog()
+            .find(|entry| saved_file.is_some_and(|name| name.eq_ignore_ascii_case(entry.filename)))
+            .map_or_else(crate::onboarding::recommended_model_id, |entry| entry.id);
         let mut form = Self {
             language: settings.output_language.clone().unwrap_or_default(),
             prefer_traditional_chinese: settings.prefer_traditional_chinese,
@@ -283,7 +291,7 @@ impl SettingsForm {
             minimum_key_time: settings.minimum_key_time,
             selected_model,
             local_models: Vec::new(),
-            selected_catalog_id: "small".into(),
+            selected_catalog_id: selected_catalog_id.into(),
             save_message: String::new(),
             download_message: String::new(),
             downloading: false,
@@ -481,6 +489,15 @@ impl SettingsForm {
 
     pub fn refresh_models(&mut self) {
         self.local_models = list_usable_models();
+        // Include the backup in the UI only. Discovery must not silently turn a
+        // new install into a configured Whisper user.
+        if let Some(path) = bundled_whisper_model() {
+            self.local_models.retain(|model| model.path != path);
+            self.local_models.push(FoundModel {
+                path,
+                source: ModelSource::Bundled,
+            });
+        }
         if !self.selected_model.is_empty()
             && !self
                 .local_models
@@ -695,7 +712,7 @@ impl SettingsForm {
     /// These shortcuts edit the same model path as the dropdown. There is no
     /// separate mode flag to drift out of sync with the saved model.
     fn show_cohere_modes(&mut self, ui: &mut Ui) -> FormAction {
-        if !lailaisay_stt::transcribe_cpp_supported() {
+        if !lailaisay_stt::cohere_supported() {
             return FormAction::None;
         }
         let mut action = FormAction::None;
@@ -749,8 +766,28 @@ impl SettingsForm {
                     }
                 }
             }
+            if let Some(backup) = self
+                .local_models
+                .iter()
+                .find(|m| m.source == ModelSource::Bundled)
+            {
+                let button = ui.add_enabled(
+                    !self.downloading,
+                    egui::Button::new("Whisper 備援")
+                        .selected(Path::new(&self.selected_model) == backup.path)
+                        .min_size(Vec2::new(0.0, ROW_H)),
+                );
+                let _ = ui.interact(button.rect, Id::new("whisper_backup"), Sense::hover());
+                if button.on_hover_text(friendly_model_label(backup)).clicked() {
+                    self.selected_model = backup.path.to_string_lossy().into_owned();
+                    self.download_message.clear();
+                }
+            }
         });
         note(ui, NANO_MODE_NOTE);
+        if cfg!(windows) {
+            note(ui, WHISPER_FALLBACK_NOTE);
+        }
         ui.add_space(8.0);
         action
     }
@@ -766,6 +803,8 @@ impl SettingsForm {
         ui.label(egui::RichText::new("使用模型").size(14.0).color(FG));
         let selected_text = if self.selected_model.is_empty() {
             "（無 / dummy）".to_string()
+        } else if !supported_model(Path::new(&self.selected_model)) {
+            "此版本不支援原本的模型，請重新選擇".to_string()
         } else {
             self.local_models
                 .iter()
@@ -804,7 +843,10 @@ impl SettingsForm {
             },
         );
         if !stt_warning.is_empty() {
-            note(ui, stt_warning);
+            danger_note(ui, stt_warning);
+        }
+        if let Some(error) = crate::onboarding::model_load_error(stt_note) {
+            danger_note(ui, error);
         }
         if let Some(loaded) = resident_load_note(stt_note, &self.local_models, &self.selected_model)
         {
@@ -854,9 +896,7 @@ impl SettingsForm {
             });
         });
         success_note(ui, &model_inventory_note(self.local_models.len()));
-        if !self.download_message.is_empty() {
-            note(ui, &self.download_message);
-        }
+        download_status(ui, &self.download_message);
         download_progress_bar(ui, self.download_progress);
 
         action
@@ -2455,6 +2495,14 @@ fn human_bytes(bytes: u64) -> String {
     }
 }
 
+fn download_status(ui: &mut Ui, message: &str) {
+    if message.starts_with("下載失敗") {
+        danger_note(ui, message);
+    } else if !message.is_empty() {
+        note(ui, message);
+    }
+}
+
 fn download_progress_text(progress: crate::models::DownloadProgress) -> String {
     match progress.total.filter(|total| *total > 0) {
         Some(total) => {
@@ -2784,7 +2832,11 @@ mod tests {
             done: 0,
             total: Some(0),
         };
-        assert_eq!(download_progress_text(no_total), "已下載 0 MB", "never a 0% bar");
+        assert_eq!(
+            download_progress_text(no_total),
+            "已下載 0 MB",
+            "never a 0% bar"
+        );
         let over = DownloadProgress {
             done: 2_000_000_000,
             total: Some(1_300_000_000),
@@ -3514,7 +3566,7 @@ mod tests {
         });
     }
 
-    fn click_events(pos: Pos2) -> Vec<egui::Event> {
+    pub(super) fn click_events(pos: Pos2) -> Vec<egui::Event> {
         vec![
             egui::Event::PointerMoved(pos),
             egui::Event::PointerButton {
@@ -3530,6 +3582,49 @@ mod tests {
                 modifiers: egui::Modifiers::default(),
             },
         ]
+    }
+
+    #[test]
+    fn model_recommendation_keeps_a_saved_whisper_and_allows_explicit_backup() {
+        let mut settings = LailaisaySettings::default();
+        let fresh = SettingsForm::from_settings(&settings);
+        assert_eq!(
+            fresh.selected_catalog_id,
+            crate::onboarding::recommended_model_id()
+        );
+        let saved = Path::new("語音 模型")
+            .join("ggml-medium.bin")
+            .to_string_lossy()
+            .into_owned();
+        settings.selected_whisper_model = Some(saved.clone());
+        let mut form = SettingsForm::from_settings(&settings);
+        assert_eq!(form.selected_catalog_id, "medium");
+        assert_eq!(form.selected_model, saved);
+        assert!(!form.is_dirty());
+        if !lailaisay_stt::cohere_supported() {
+            return;
+        }
+
+        form.pane = SettingsSection::Whisper;
+        let backup = Path::new("應用程式").join("ggml-tiny-q5_1.bin");
+        form.local_models = vec![FoundModel {
+            path: backup.clone(),
+            source: ModelSource::Bundled,
+        }];
+        let ctx = egui::Context::default();
+        theme::apply_visuals(&ctx);
+        let size = Vec2::from(SETTINGS_MIN_SIZE);
+        run_settings(&ctx, &mut form, size, vec![]);
+        run_settings(&ctx, &mut form, size, vec![]);
+        let button = ctx
+            .read_response(Id::new("whisper_backup"))
+            .expect("backup choice");
+        assert_rect_inside(button.rect, Rect::from_min_size(Pos2::ZERO, size));
+        run_settings(&ctx, &mut form, size, click_events(button.rect.center()));
+        assert!(form.is_dirty());
+        assert_eq!(settings.selected_whisper_model, Some(saved));
+        form.apply_to(&mut settings);
+        assert_eq!(settings.selected_whisper_model.as_deref(), backup.to_str());
     }
 
     #[test]
@@ -3588,7 +3683,7 @@ mod tests {
             });
             Some(action)
         };
-        if !lailaisay_stt::transcribe_cpp_supported() {
+        if !lailaisay_stt::cohere_supported() {
             assert_eq!(click(&mut form, &COHERE_NANO_Q8), None);
             return;
         }
