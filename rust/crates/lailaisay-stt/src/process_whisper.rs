@@ -269,7 +269,11 @@ impl Transcriber for ProcessTranscriber {
                 Ok(t) => {
                     let fallback = candidate.model != self.candidates[0].model;
                     self.fallback.store(fallback, Ordering::Relaxed);
-                    let mut note = format!("{label} · {}", session.device);
+                    let mut note = if label.contains(&session.device) {
+                        label.to_owned()
+                    } else {
+                        format!("{label} · {}", session.device)
+                    };
                     if fallback {
                         let name = candidate
                             .model
@@ -282,7 +286,7 @@ impl Transcriber for ProcessTranscriber {
                             } else {
                                 "原選用的 Whisper 模型"
                             };
-                        note = format!("{primary} 無法辨識，已回退至 {label}（{name}）");
+                        note = format!("{primary} 無法使用，已回退至 {label}（{name}）");
                     } else if !state.failures.is_empty() {
                         note.push_str(" · GPU 或加速模式不可用，已回退至相容裝置");
                     }
@@ -385,7 +389,7 @@ done"#;
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let model = dir.join("cohere-transcribe-2.0-nano-Q8_0.gguf");
-        let backup = dir.join("ggml-tiny-q5_1.bin");
+        let backup = dir.join("ggml-small-q5_1.bin");
         std::fs::write(&model, b"nano").unwrap();
         std::fs::write(&backup, b"backup").unwrap();
         script(
@@ -426,7 +430,7 @@ done"#,
         std::fs::create_dir(&dir).unwrap();
         let model = dir.join("cohere-transcribe-2.0-Q8_0.gguf");
         let local = dir.join("ggml-small.bin");
-        let bundled = dir.join("ggml-tiny-q5_1.bin");
+        let bundled = dir.join("ggml-small-q5_1.bin");
         for p in [&model, &local, &bundled] {
             std::fs::write(p, b"fixture").unwrap();
         }
@@ -484,7 +488,7 @@ case "$1" in *small.bin) echo '{{"Error":"broken file"}}'; exit 1;; esac
         assert_eq!(forwarded.user_prompt.as_deref(), Some("台灣"));
         assert_eq!(forwarded.vocabulary, vocab);
         assert_eq!(forwarded.allow_beam_rescore, Some(true));
-        assert!(stt.device_note().unwrap().contains("ggml-tiny-q5_1.bin"));
+        assert!(stt.device_note().unwrap().contains("ggml-small-q5_1.bin"));
     }
 
     #[test]
@@ -538,26 +542,26 @@ case "$1" in *small.bin) echo '{{"Error":"broken file"}}'; exit 1;; esac
     }
 
     #[test]
-    fn missing_primary_and_damaged_local_whisper_still_reach_bundled_tiny() {
+    fn damaged_local_whisper_still_reaches_the_bundled_model() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let local = dir.join("ggml-small.bin");
-        let tiny = dir.join("ggml-tiny-q5_1.bin");
+        let backup = dir.join("ggml-small-q5_1.bin");
         std::fs::write(&local, b"broken").unwrap();
-        std::fs::write(&tiny, b"fixture").unwrap();
+        std::fs::write(&backup, b"fixture").unwrap();
         script(
             dir,
             Worker::WhisperCpu.filename(),
             &format!("case \"$1\" in *small.bin) exit 1;; esac\n{CPU}"),
         );
-        let stt = ProcessTranscriber::whisper_in(dir, &local, Some(&tiny)).unwrap();
+        let stt = ProcessTranscriber::whisper_in(dir, &local, Some(&backup)).unwrap();
         assert_eq!(
             stt.transcribe_pcm16k(&[0.5], None, None).unwrap().text,
             "一二三"
         );
         assert!(stt.using_fallback_model());
         let note = stt.device_note().unwrap();
-        assert!(note.contains("ggml-tiny-q5_1.bin") && !note.contains("Cohere"));
+        assert!(note.contains("ggml-small-q5_1.bin") && !note.contains("Cohere"));
     }
 
     #[test]

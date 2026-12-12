@@ -4,6 +4,7 @@ param([string]$Installer = '')
 $ErrorActionPreference = 'Stop'
 if ($env:CI -ne 'true') { throw 'Installer smoke test is restricted to disposable CI runners' }
 . (Join-Path $PSScriptRoot 'windows-speech-payload.ps1')
+. (Join-Path $PSScriptRoot 'windows-runtime.ps1')
 $root = Split-Path -Parent $PSScriptRoot
 $output = Join-Path $root 'dist/windows/installer'
 if (-not $Installer) {
@@ -60,6 +61,17 @@ function Assert-UserDataPreserved {
     }
 }
 function Assert-InstalledSpeechPayload {
+    $portable = Join-Path $root 'dist/windows/lailaisay'
+    foreach ($file in ($requiredVcDlls + @('THIRD-PARTY-NOTICES.txt', 'build-info.json'))) {
+        $installedHash = (Get-FileHash -LiteralPath (Join-Path $installDir $file) -Algorithm SHA256).Hash
+        $portableHash = (Get-FileHash -LiteralPath (Join-Path $portable $file) -Algorithm SHA256).Hash
+        if ($installedHash -ne $portableHash) { throw "Portable and installed files differ: $file" }
+    }
+    $info = Get-Content -LiteralPath (Join-Path $installDir 'build-info.json') -Raw | ConvertFrom-Json
+    $runtimeVersion = (Get-Item -LiteralPath (Join-Path $installDir 'vcruntime140.dll')).VersionInfo.FileVersion
+    if (-not $info.runtimeSourceVersion -or $info.runtimeSourceVersion -ne $runtimeVersion) {
+        throw 'Installed runtime source version mismatch'
+    }
     foreach ($file in $speechPayload) {
         $path = Join-Path $installDir $file
         if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -eq 0) {
@@ -71,7 +83,7 @@ function Assert-InstalledSpeechPayload {
     }
 }
 function Assert-SpeechPayloadRemoved {
-    foreach ($file in $speechPayload) {
+    foreach ($file in ($speechPayload + $requiredVcDlls + @('THIRD-PARTY-NOTICES.txt', 'build-info.json'))) {
         if (Test-Path -LiteralPath (Join-Path $installDir $file)) { throw "Uninstall left behind: $file" }
     }
 }
@@ -124,7 +136,7 @@ if ($registered.DisplayVersion -ne $info.version) { throw 'Installed version mis
 if ($registered.InstallLocation.TrimEnd('\') -ne $installDir.TrimEnd('\')) { throw 'Upgrade changed install directory' }
 if (-not (Test-Path $desktopLink)) { throw 'Selected desktop shortcut missing' }
 Assert-InstalledSpeechPayload
-foreach ($file in @('lailaisay-app.exe', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'lailaisay.ico', 'FONT-LICENSE.txt')) {
+foreach ($file in @('lailaisay-app.exe', 'lailaisay.ico', 'FONT-LICENSE.txt')) {
     if (-not (Test-Path (Join-Path $installDir $file))) { throw "Installed file missing: $file" }
 }
 if (-not (Test-Path (Join-Path $programs 'lailaisay.lnk'))) { throw 'Renamed Start menu shortcut missing' }

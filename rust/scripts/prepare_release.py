@@ -19,11 +19,12 @@ PKG = "lailaisay.pkg"
 DIRECT = "lailaisay-notarized.zip"
 PORTABLE = "lailaisay-windows.zip"
 APP = "lailaisay.app"
-BUNDLED_WHISPER = "ggml-tiny-q5_1.bin"
-BUNDLED_WHISPER_SHA256 = "818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7"
+BUNDLED_WHISPER = "ggml-small-q5_1.bin"
+BUNDLED_WHISPER_SHA256 = "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb"
 WINDOWS_FILES = {
     "lailaisay-app.exe", "lailaisay-whisper-cpu.exe", "lailaisay-whisper-avx2.exe",
     "lailaisay-cohere-cpu.exe", "lailaisay-cohere-vulkan.exe", BUNDLED_WHISPER, "WHISPER-LICENSE.txt",
+    "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll", "THIRD-PARTY-NOTICES.txt",
     "lailaisay-whisper-vulkan.exe", "lailaisay-diagnostics.cmd", "LICENSE",
     "FONT-LICENSE.txt", "README.txt", "build-info.json",
 }
@@ -112,7 +113,7 @@ def check_windows(folder, win_version, commit):
         for name in WINDOWS_FILES:
             path = "lailaisay/" + name
             require(path in names and archive.getinfo(path).file_size, f"Missing Windows file: {name}")
-            if name.endswith(".exe"):
+            if name.endswith((".exe", ".dll")):
                 with archive.open(path) as exe:
                     require(exe.read(2) == b"MZ", f"Invalid Windows executable: {name}")
         with archive.open("lailaisay/" + BUNDLED_WHISPER) as model:
@@ -124,6 +125,8 @@ def check_windows(folder, win_version, commit):
         info = json.loads(archive.read("lailaisay/build-info.json"))
         require(info["version"] == win_version and info["commit"] == commit,
                 "Portable archive version/commit mismatch")
+        require(isinstance(info.get("runtimeSourceVersion"), str) and info["runtimeSourceVersion"].strip(),
+                "Missing portable Visual C++ runtime version")
     return hashes
 
 

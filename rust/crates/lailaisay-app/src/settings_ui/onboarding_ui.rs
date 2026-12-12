@@ -363,7 +363,7 @@ mod tests {
         let ctx = egui::Context::default();
         theme::apply_visuals(&ctx);
         let mut form = SettingsForm::from_settings(&LailaisaySettings::default());
-        let backup = Path::new("語音 工具").join("ggml-tiny-q5_1.bin");
+        let backup = Path::new("語音 工具").join("ggml-small-q5_1.bin");
         form.local_models = vec![FoundModel {
             path: backup.clone(),
             source: ModelSource::Bundled,

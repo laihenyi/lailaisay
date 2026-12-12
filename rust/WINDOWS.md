@@ -4,7 +4,7 @@ Settings / core / enhance / CLI, plus a live **press-and-hold hotkey**
 (`WH_KEYBOARD_LL`), **SendInput** paste, and a **notification-area tray**
 (開啟設定 / 結束 lailaisay). Complete builds support Cohere Transcribe 2.0 Q8
 (準確模式), Nano Q8 (極速模式) and local Whisper (Whisper 備援).
-The two Cohere downloads are optional. The bundled multilingual Whisper Tiny
+The two Cohere downloads are optional. The bundled multilingual Whisper Small
 Q5_1 model lets the user get started offline.
 
 No API keys.
@@ -132,8 +132,10 @@ Override with `TOK_CONFIG` / `TOK_MODELS_DIR` as on other OS.
 The ignored `windows_cohere_download` integration test calls the production
 downloader on a disposable Windows runner. Both pinned Q8 weights are verified
 and stay in the runner's temporary folder. `scripts/test_windows_cohere.py`
-requires the correct engine to transcribe an 11-second English fixture in both
-packages. A damaged Q8 file must trigger Whisper. The portable test additionally
+requires the correct engine to transcribe an 11-second English fixture and
+[a Mandarin fixture](https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/blob/2365baeacb507f821a0c8120fcee3d484dba7a07/test_wavs/zh.wav)
+in both packages. The Mandarin output must have Traditional Chinese characters
+and the two correct times. A damaged Q8 file must trigger Whisper. The portable test additionally
 checks that a local Whisper model takes priority and that corrupt local weights
 still reach the bundled model. Physical GPU inference requires separate hardware.
 
@@ -165,7 +167,8 @@ Both packages use the workspace version in `Cargo.toml` followed by `GITHUB_RUN_
 For example, workspace version `1.5.0` and run `130` produce `1.5.0.130`.
 Local builds without a run number use `0` as the fourth component.
 The ZIP contains `lailaisay/build-info.json` with `version` and `commit` (`GITHUB_SHA`, or
-`null` when unset). The installer adds `runtimeSourceVersion` to its copy of that file.
+`null` when unset). Both packages include the app-local MSVC runtime DLLs from
+the build tools' redistributable directory and record `runtimeSourceVersion`.
 Use the default version for releases so both packages match.
 
 The Traditional Chinese translation is pinned in `windows/Languages`.
@@ -209,15 +212,15 @@ Apple Silicon macOS paths: [MAC_SMOKE.md](MAC_SMOKE.md) and
 「極速模式」（Nano Q8，約 528 MB）較省空間，辨識人名和專有名詞時可能多一些錯字。
 在「開啟設定 → 語音模型」下載、選取並儲存。兩個模型可同時保留，切換時只載入選定的模型。
 
-安裝版與免安裝版都附有 [多語言 Whisper Tiny Q5_1](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-tiny-q5_1.bin)
-（約 32 MB，授權見 `WHISPER-LICENSE.txt`）。第一次設定可按「使用內建 Whisper 備援（免下載）」，
+安裝版與免安裝版都附有 [多語言 Whisper Small Q5_1](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-small-q5_1.bin)
+（約 190 MB，授權見 `WHISPER-LICENSE.txt`）。第一次設定可按「使用內建 Whisper 備援（免下載）」，
 日後亦可在「語音模型」改選「Whisper 備援」。升級保留原本的模型選擇。
 
 主程式 `lailaisay-app.exe` 依需要啟動下列辨識程序。同一時間只保留成功的程序。
 
 - `lailaisay-cohere-vulkan.exe` 使用 Vulkan 執行選定的完整或 Nano Q8 模型。
 - `lailaisay-cohere-cpu.exe` 在 GPU 無法使用時，以 CPU 重試相同的 Cohere 模型。
-  兩者都失敗時，程式先試本機已有的 Whisper，再試套件內的 `ggml-tiny-q5_1.bin`。
+  兩者都失敗時，程式先試本機已有的 Whisper，再試套件內的 `ggml-small-q5_1.bin`。
   備援不覆寫使用者偏好。靜音回傳空白會正常結束，不會重送。
 
 - `lailaisay-whisper-vulkan.exe`：首次辨識列舉 Vulkan 裝置，優先選獨立 GPU，

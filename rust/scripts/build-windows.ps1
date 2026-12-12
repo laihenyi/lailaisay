@@ -12,7 +12,7 @@ function Get-BundledWhisperModel {
     $url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/$revision/$bundledWhisperModel"
     $partial = "$destination.$([guid]::NewGuid()).partial"
     try {
-        curl.exe --fail --location --retry 3 --max-time 180 --output $partial $url
+        curl.exe --fail --location --retry 3 --max-time 600 --output $partial $url
         if ($LASTEXITCODE -ne 0) { throw 'Bundled Whisper model download failed' }
         if (-not (Test-BundledWhisperModel $partial)) { throw "Bad size or SHA-256 for $bundledWhisperModel" }
         Move-Item -LiteralPath $partial -Destination $destination -Force

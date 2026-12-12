@@ -309,6 +309,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Model download failed" }
           curl.exe --fail --location --retry 2 --max-time 60 https://raw.githubusercontent.com/ggml-org/whisper.cpp/master/samples/jfk.wav --output "$env:RUNNER_TEMP/lailaisay-jfk.wav"
           if ($LASTEXITCODE -ne 0) { throw "Audio download failed" }
+          $zh = Join-Path $env:RUNNER_TEMP 'lailaisay-zh.wav'
+          curl.exe --fail --location --retry 2 --max-time 60 https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/2365baeacb507f821a0c8120fcee3d484dba7a07/test_wavs/zh.wav --output $zh
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $zh).Hash -ne 'b77f1794fe374a0ba1ee1dc458bfaf9349496cbbfc32780c50ba3c5a7ad8e373') { throw "Unexpected Mandarin fixture" }
       - name: Run real Whisper inference in release app
         shell: pwsh
         timeout-minutes: 12
@@ -349,6 +352,10 @@ jobs:
           $info = Get-Content dist/windows/lailaisay/build-info.json -Raw | ConvertFrom-Json
           $expected = & ./scripts/package-windows-installer.ps1 -VersionOnly
           if ($info.version -ne $expected -or $info.commit -ne $env:GITHUB_SHA) { throw "Portable build identity mismatch" }
+          if (-not $info.runtimeSourceVersion) { throw "Missing portable runtime version" }
+          foreach ($name in @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'THIRD-PARTY-NOTICES.txt')) {
+            if (-not (Test-Path "dist/windows/lailaisay/$name" -PathType Leaf)) { throw "Missing portable file: $name" }
+          }
           $hash = (Get-FileHash dist/windows/lailaisay-windows.zip -Algorithm SHA256).Hash.ToLowerInvariant()
           if ((Get-Content dist/windows/lailaisay-windows.zip.sha256 -Raw) -cne "$hash  lailaisay-windows.zip`n") { throw "Portable checksum or line ending mismatch" }
       - name: Real full Q8, Nano Q8 and offline Whisper fallback in the portable app

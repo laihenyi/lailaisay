@@ -259,6 +259,14 @@ impl SettingsForm {
             .selected_whisper_model
             .clone()
             .filter(|s| !s.is_empty())
+            .filter(|s| {
+                // Show the current package path when a portable copy was moved.
+                let bundled = Some(std::ffi::OsStr::new(
+                    crate::models::BUNDLED_WHISPER_FILENAME,
+                ));
+                Path::new(s).file_name() != bundled
+                    || resolved.as_deref().and_then(Path::file_name) != bundled
+            })
             .or_else(|| resolved.map(|p| p.to_string_lossy().into_owned()))
             .unwrap_or_default();
         // Show the remapped production path so Settings does not still list
@@ -3606,7 +3614,7 @@ mod tests {
         }
 
         form.pane = SettingsSection::Whisper;
-        let backup = Path::new("應用程式").join("ggml-tiny-q5_1.bin");
+        let backup = Path::new("應用程式").join("ggml-small-q5_1.bin");
         form.local_models = vec![FoundModel {
             path: backup.clone(),
             source: ModelSource::Bundled,

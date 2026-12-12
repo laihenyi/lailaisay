@@ -35,7 +35,7 @@ class ReleaseTests(unittest.TestCase):
         self.exe = f"lailaisay-Setup-{self.win_version}-x64.exe"
         (self.windows / self.exe).write_bytes(b"MZsetup")
         release.checksum(self.windows / self.exe, create=True)
-        digest = patch.object(release, "BUNDLED_WHISPER_SHA256", hashlib.sha256(b"tiny fixture").hexdigest())
+        digest = patch.object(release, "BUNDLED_WHISPER_SHA256", hashlib.sha256(b"backup fixture").hexdigest())
         self.addCleanup(digest.stop)
         digest.start()
         self.portable()
@@ -44,11 +44,11 @@ class ReleaseTests(unittest.TestCase):
         self.signer = signer.start()
 
     def portable(self, omit=None, files=None, **overrides):
-        info = dict(version=self.win_version, commit=self.commit)
+        info = dict(version=self.win_version, commit=self.commit, runtimeSourceVersion="14.44.35211.0")
         info.update(overrides)
         payload = {name: b"MZpayload" for name in release.WINDOWS_FILES}
         payload["build-info.json"] = json.dumps(info)
-        payload[release.BUNDLED_WHISPER] = b"tiny fixture"
+        payload[release.BUNDLED_WHISPER] = b"backup fixture"
         payload["WHISPER-LICENSE.txt"] = (release.ROOT / "windows/WHISPER-LICENSE.txt").read_bytes()
         payload.update(files or {})
         path = self.windows / release.PORTABLE
@@ -108,7 +108,8 @@ class ReleaseTests(unittest.TestCase):
                 release.check_ci(dict(self.ci, **{field: bad}), self.commit)
 
     def test_bad_portable_never_creates_a_candidate(self):
-        for change in (dict(version="1.0.0.2"), dict(commit="old"), dict(omit="lailaisay-whisper-avx2.exe")):
+        for change in (dict(version="1.0.0.2"), dict(commit="old"), dict(omit="lailaisay-whisper-avx2.exe"),
+                       dict(runtimeSourceVersion=None), dict(runtimeSourceVersion=" ")):
             self.portable(**change)
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.assemble()
@@ -122,7 +123,8 @@ class ReleaseTests(unittest.TestCase):
 
     def test_windows_requires_both_cohere_workers_and_offline_fallback(self):
         for name in ("lailaisay-cohere-cpu.exe", "lailaisay-cohere-vulkan.exe",
-                     "ggml-tiny-q5_1.bin", "WHISPER-LICENSE.txt"):
+                     "ggml-small-q5_1.bin", "WHISPER-LICENSE.txt", "msvcp140.dll",
+                     "vcruntime140.dll", "vcruntime140_1.dll", "THIRD-PARTY-NOTICES.txt"):
             self.portable(omit=name)
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "Missing Windows file"):
                 self.assemble()
@@ -131,6 +133,7 @@ class ReleaseTests(unittest.TestCase):
     def test_new_outer_checksum_cannot_hide_a_bad_windows_payload(self):
         for name, message in ((release.BUNDLED_WHISPER, "Incorrect bundled Whisper model"),
                               ("WHISPER-LICENSE.txt", "Incorrect bundled Whisper license"),
+                              ("vcruntime140.dll", "Invalid Windows executable"),
                               ("unexpected.GGUF", "downloaded separately")):
             self.portable(files={name: b"substituted"})
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, message):

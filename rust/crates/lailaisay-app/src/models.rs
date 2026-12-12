@@ -39,8 +39,8 @@ const FULL_REVISION: &str = "7218fde3c8766bdbc0bea5e1f9c34af6c76d1d85";
 const FULL_SHA256: &str = "5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca";
 const NANO_REVISION: &str = "e964315c3683c5c767418452ccce0819f455ac11";
 const NANO_SHA256: &str = "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89";
-const BUNDLED_WHISPER_FILENAME: &str = "ggml-tiny-q5_1.bin";
-const BUNDLED_WHISPER_BYTES: u64 = 32_152_673;
+pub(crate) const BUNDLED_WHISPER_FILENAME: &str = "ggml-small-q5_1.bin";
+const BUNDLED_WHISPER_BYTES: u64 = 190_085_487;
 
 /// Downloadable whisper.cpp and transcribe.cpp weights.
 pub const CATALOG: &[CatalogEntry] = &[
@@ -400,7 +400,7 @@ pub fn friendly_model_label(model: &FoundModel) -> String {
         .map(|m| format!(" · {}", human_bytes(m.len())))
         .unwrap_or_default();
     let friendly = match name.as_str() {
-        BUNDLED_WHISPER_FILENAME => "Whisper 備援 · Tiny Q5_1",
+        BUNDLED_WHISPER_FILENAME => "Whisper 備援 · Small Q5_1",
         "ggml-tiny.bin" => "Tiny · 快速測試",
         "ggml-base.bin" => "Base · 輕量",
         "ggml-small.bin" | "ggml-model-whisper-small.bin" => "Small · 速度與品質平衡",
@@ -438,7 +438,7 @@ pub fn resolve_whisper_model(settings: &LailaisaySettings) -> Option<PathBuf> {
 
 fn resolve_with_bundled(
     settings: &LailaisaySettings,
-    bundled: impl FnOnce() -> Option<PathBuf>,
+    bundled: impl Fn() -> Option<PathBuf>,
 ) -> Option<PathBuf> {
     let mut missing_cohere = false;
     if let Some(raw) = settings.selected_whisper_model.as_deref() {
@@ -452,6 +452,15 @@ fn resolve_with_bundled(
             let in_dir = models_dir().join(candidate);
             if usable_model_file(&in_dir) {
                 return Some(in_dir);
+            }
+            // Portable users can move the entire app, including the selected offline model.
+            if as_is
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case(BUNDLED_WHISPER_FILENAME))
+            {
+                if let Some(path) = bundled() {
+                    return Some(path);
+                }
             }
             missing_cohere = cohere_entry(&as_is).is_some();
         }
@@ -965,6 +974,13 @@ mod tests {
         let fresh = resolve_with_bundled(&settings, bundled);
         settings.selected_whisper_model = Some(backup.to_string_lossy().into_owned());
         let explicit = resolve_with_bundled(&settings, bundled);
+        settings.selected_whisper_model = Some(
+            root.join("old location")
+                .join(BUNDLED_WHISPER_FILENAME)
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let moved = resolve_with_bundled(&settings, bundled);
         let full = cache.join(COHERE_Q8.filename);
         settings.selected_whisper_model = Some(full.to_string_lossy().into_owned());
         let missing = resolve_with_bundled(&settings, bundled);
@@ -980,6 +996,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(fresh, None, "fresh install must choose a model");
         assert_eq!(explicit, Some(backup.clone()));
+        assert_eq!(moved, Some(backup.clone()));
         assert_eq!(missing, Some(backup.clone()));
         assert_eq!(truncated, Some(backup));
         assert!(wrong_hash.unwrap_err().contains("驗證失敗"));

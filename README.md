@@ -37,7 +37,7 @@ Press-and-hold a hotkey to transcribe your voice locally and paste the result wh
 
 - 執行安裝檔 `lailaisay-Setup-<版本>.<建置序號>-x64.exe`（不需系統管理員權限，安裝於 `%LOCALAPPDATA%\Programs\lailaisay`），或完整解壓縮免安裝版 ZIP 後執行 `lailaisay-app.exe`。
 - 在「設定 → 語音模型」下載「準確模式」或「極速模式」，選取後按「儲存設定」。升級會保留原本的模型選擇。想離線開始可直接選「Whisper 備援」。
-- 若 Cohere 的 GPU 和 CPU 辨識都失敗，程式會用同一段錄音嘗試本機 Whisper，最後可用內建的多語言 Whisper Tiny（約 32 MB）。「語音模型」會顯示實際使用的引擎。
+- 若 Cohere 的 GPU 和 CPU 辨識都失敗，程式會用同一段錄音嘗試本機 Whisper，最後可用內建的多語言 Whisper Small（約 190 MB）。「語音模型」會顯示實際使用的引擎。
 - 系統匣提供**開啟設定**、**修正上一句並學習…**與**結束 lailaisay**。預設按住 `Win+Shift+Space` 說話、放開後自動貼上（可在設定改為 `Ctrl+Shift+Space`）。
 - 完整說明見 [`rust/WINDOWS.md`](rust/WINDOWS.md)。
 

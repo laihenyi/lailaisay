@@ -14,12 +14,14 @@ param(
     [switch]$LayoutOnly,
     [switch]$Zip,
     [string]$BinPath = "",
-    [string]$OutDir = ""
+    [string]$OutDir = "",
+    [string]$VcRedistDir = ""
 )
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'windows-speech-payload.ps1')
+. (Join-Path $PSScriptRoot 'windows-runtime.ps1')
 # windows-cohere enables Whisper transitively, including for custom feature lists.
 $bundleSpeech = $Features -match '(^|[,/\s])(whisper|windows-cohere)($|[,\s])'
 if (-not $OutDir) {
@@ -41,7 +43,7 @@ Run:
 
 Choose Cohere Transcribe 2.0 Q8 for accuracy or Nano Q8 for speed in Settings.
 Cohere uses a Vulkan or CPU worker. Whisper supports Vulkan, AVX2 and baseline CPU.
-The bundled multilingual Whisper Tiny model provides an offline fallback.
+The bundled multilingual Whisper Small Q5_1 model provides an offline fallback.
 Includes pure-Rust VAD silence protection, Taiwan-Mandarin phonetic matching, confidence-gated
 beam rescoring, and Quick-Fix correction learning (tray: 修正上一句並學習…).
 The GPU worker is isolated: missing drivers or native GPU failures retry the same audio on CPU.
@@ -59,7 +61,7 @@ Permissions:
 See WINDOWS.md in the repo for paste limits, CI, and packaging notes.
 No API keys or Ollama required. GPU use requires a compatible Vulkan driver.
 Users do not need the Vulkan SDK. If GPU fails, update the display driver and
-restart lailaisay to retry. For slower CPUs, select base or tiny in Settings.
+restart lailaisay to retry.
 Keep all worker executables, $bundledWhisperModel and $bundledWhisperLicense beside lailaisay-app.exe.
 "@
     Set-Content -Path (Join-Path $DestDir "README.txt") -Value $readme -Encoding UTF8
@@ -139,6 +141,7 @@ if (-not (Test-Path -LiteralPath $bin -PathType Leaf)) {
 
 # Validate all speech assets before replacing an existing portable folder.
 $sources = @()
+$runtime = $null
 if ($bundleSpeech) {
     $binDir = Split-Path -Parent (Resolve-Path -LiteralPath $bin).Path
     foreach ($file in $speechPayload) {
@@ -155,6 +158,7 @@ if ($bundleSpeech) {
         }
         $sources += $source
     }
+    $runtime = Resolve-WindowsRuntime -VcRedistDir $VcRedistDir
 }
 Initialize-PortableFolder
 $exeName = "lailaisay-app.exe"
@@ -178,10 +182,7 @@ $license = Join-Path (Split-Path $Root) "LICENSE"
 if (Test-Path $license) {
     Copy-Item $license (Join-Path $OutDir "LICENSE")
 }
-@{
-    version = $version
-    commit = $env:GITHUB_SHA
-} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutDir 'build-info.json') -Encoding UTF8
+Write-WindowsRuntimeAndBuildInfo -Destination $OutDir -Version $version -Runtime $runtime
 
 Write-Host "Copied $bin → $(Join-Path $OutDir $exeName)"
 Write-Host "Portable folder: $OutDir"

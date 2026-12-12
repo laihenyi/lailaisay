@@ -12,7 +12,7 @@ fn main() {
             std::env::set_var("GGML_VK_VISIBLE_DEVICES", index.to_string());
             params.use_gpu = true;
             params.gpu_device = 0;
-            format!("GPU · Vulkan · {name}")
+            name
         };
         #[cfg(not(feature = "vulkan"))]
         let device = "CPU".to_owned();
