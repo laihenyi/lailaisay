@@ -32,7 +32,8 @@ function Build-CohereWorker {
     if ($LASTEXITCODE -ne 0 -or $deps -match '^whisper-rs(-sys)? ') {
         throw "Cannot verify isolation from whisper-rs for $feature"
     }
-    $workerArgs += @('--release', '--target-dir', $TargetDir, '--bin', 'lailaisay-cohere-worker')
+    $workerArgs += @('--release', '--target-dir', $TargetDir, '--bin', 'lailaisay-cohere-worker',
+        '--message-format=json-render-diagnostics')
     if ($Vulkan) {
         # transcribe-cpp-sys links vulkan-1 by name. Give the final Rust link
         # the import library location, without changing the user's LIB flags.
@@ -45,28 +46,42 @@ function Build-CohereWorker {
             $include = Join-Path $env:VULKAN_SDK 'Include'
             $env:TRANSCRIBE_CMAKE_ARGS += " -DSPIRV-Headers_DIR:PATH=`"$spirv`" -DGGML_VULKAN_SPIRV_INCLUDE_DIR:PATH=`"$include`""
         }
-        cargo rustc @workerArgs -- -L "native=$lib"
+        $messages = cargo rustc @workerArgs -- -L "native=$lib"
     } else {
-        cargo build @workerArgs
+        $messages = cargo build @workerArgs
     }
     if ($LASTEXITCODE -ne 0) { throw "Cohere $backend worker build failed" }
 
-    $caches = @(Get-ChildItem -Path "$TargetDir/release/build/transcribe-cpp-sys-*/out/build/CMakeCache.txt" -File)
-    if (-not $caches) { throw "Missing transcribe.cpp cache for $backend" }
-    foreach ($cache in $caches) {
-        $flags = Get-Content -LiteralPath $cache.FullName
-        foreach ($flag in $portableFlags) {
-            if ($flags -notcontains "GGML_${flag}:BOOL=OFF") { throw "Unsafe Cohere $backend CPU flag: $flag" }
-        }
-        $linkFile = Join-Path $cache.DirectoryName 'transcribe-link.json'
-        $link = Get-Content -LiteralPath $linkFile -Raw | ConvertFrom-Json
-        if ($link.shared -or $link.backend_dl -or $link.backends -notcontains 'cpu' -or
-            ($link.backends -contains 'vulkan') -ne $Vulkan.IsPresent -or
-            ($link.system_libs -contains 'vulkan-1') -ne $Vulkan.IsPresent) {
-            throw "Unexpected native dependency in Cohere $backend build: $linkFile"
-        }
+    # Take paths from this Cargo invocation. A wildcard in target/release/build
+    # misses split build directories and can pick up caches from older builds.
+    $records = $messages | ForEach-Object { ConvertFrom-Json -InputObject $_ }
+    $native = @($records | Where-Object {
+        $_.reason -eq 'build-script-executed' -and $_.package_id -match '#transcribe-cpp-sys@'
+    })
+    $workers = @($records | Where-Object {
+        $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'lailaisay-cohere-worker' -and $_.executable
+    })
+    if ($native.Count -ne 1 -or $workers.Count -ne 1) {
+        throw "Ambiguous Cohere $backend output: $($native.Count) native builds, $($workers.Count) executables"
     }
-    Copy-Item -LiteralPath "$TargetDir/release/lailaisay-cohere-worker.exe" -Destination "target/release/lailaisay-cohere-$backend.exe" -Force
+    $out = $native[0].out_dir
+    $cache = Join-Path $out 'build/CMakeCache.txt'
+    if (-not (Test-Path -LiteralPath $cache -PathType Leaf)) { throw "Missing transcribe.cpp $backend cache: $cache" }
+    $flags = Get-Content -LiteralPath $cache
+    foreach ($flag in $portableFlags) {
+        if ($flags -notcontains "GGML_${flag}:BOOL=OFF") { throw "Unsafe Cohere $backend CPU flag: $flag in $cache" }
+    }
+    # Use the installed manifest that transcribe-cpp-sys used to link the worker.
+    $linkFile = Join-Path $out 'lib/transcribe-link.json'
+    if (-not (Test-Path -LiteralPath $linkFile -PathType Leaf)) { $linkFile = Join-Path $out 'lib64/transcribe-link.json' }
+    $link = Get-Content -LiteralPath $linkFile -Raw | ConvertFrom-Json
+    if ($link.shared -or $link.backend_dl -or $link.backends -notcontains 'cpu' -or
+        ($link.backends -contains 'vulkan') -ne $Vulkan.IsPresent -or
+        ($link.system_libs -contains 'vulkan-1') -ne $Vulkan.IsPresent) {
+        throw "Unexpected native dependency in Cohere $backend build: $linkFile"
+    }
+    Write-Host "Verified Cohere $backend build: $cache, $linkFile"
+    Copy-Item -LiteralPath $workers[0].executable -Destination "target/release/lailaisay-cohere-$backend.exe" -Force
 }
 
 Push-Location $root
