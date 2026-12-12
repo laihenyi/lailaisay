@@ -111,6 +111,15 @@ class ReleaseTests(unittest.TestCase):
             self.assemble()
         self.assertFalse(self.folder.exists())
 
+    def test_reject_windows_crlf_that_breaks_macos_shasum(self):
+        for name in (self.exe, release.PORTABLE):
+            sidecar = self.windows / (name + ".sha256")
+            original = sidecar.read_bytes()
+            sidecar.write_bytes(original.rstrip(b"\r\n") + b"\r\n")
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "Checksum mismatch"):
+                release.check_windows(self.windows, self.win_version, self.commit)
+            sidecar.write_bytes(original)
+
     def test_extra_or_substituted_public_assets(self):
         self.assemble()
         extra = self.folder / "github" / release.PKG

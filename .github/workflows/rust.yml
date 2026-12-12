@@ -336,7 +336,7 @@ jobs:
           $expected = & ./scripts/package-windows-installer.ps1 -VersionOnly
           if ($info.version -ne $expected -or $info.commit -ne $env:GITHUB_SHA) { throw "Portable build identity mismatch" }
           $hash = (Get-FileHash dist/windows/lailaisay-windows.zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ((Get-Content dist/windows/lailaisay-windows.zip.sha256 -Raw).Trim() -cne "$hash  lailaisay-windows.zip") { throw "Portable checksum mismatch" }
+          if ((Get-Content dist/windows/lailaisay-windows.zip.sha256 -Raw) -cne "$hash  lailaisay-windows.zip`n") { throw "Portable checksum or line ending mismatch" }
       - name: Upload Windows portable app
         uses: actions/upload-artifact@v4
         with:
@@ -348,7 +348,13 @@ jobs:
           retention-days: 14
       - name: Build Windows installer
         shell: pwsh
-        run: ./scripts/package-windows-installer.ps1
+        run: |
+          ./scripts/package-windows-installer.ps1
+          $version = & ./scripts/package-windows-installer.ps1 -VersionOnly
+          $name = "lailaisay-Setup-$version-x64.exe"
+          $file = Join-Path dist/windows/installer $name
+          $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ((Get-Content -LiteralPath "$file.sha256" -Raw) -cne "$hash  $name`n") { throw "Installer checksum or line ending mismatch" }
       - name: Test install, upgrade, inference and uninstall
         shell: pwsh
         timeout-minutes: 15

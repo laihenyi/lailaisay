@@ -80,5 +80,6 @@ if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed ($LASTEXITCODE)" }
 $installer = Join-Path $output "lailaisay-Setup-$Version-x64.exe"
 if (-not (Test-Path $installer)) { throw 'Installer output missing' }
 $hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant()
-"$hash  $(Split-Path $installer -Leaf)" | Set-Content "$installer.sha256" -Encoding ASCII
+# Use one LF so macOS shasum -c can read this file as well.
+Set-Content -LiteralPath "$installer.sha256" -Encoding ASCII -NoNewline -Value "$hash  $(Split-Path $installer -Leaf)`n"
 Write-Host "Installer: $installer"

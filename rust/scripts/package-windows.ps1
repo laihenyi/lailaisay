@@ -69,7 +69,8 @@ function Write-PortableArchive {
     Compress-Archive -LiteralPath $Directory -DestinationPath $zipPath
     if ($IncludeChecksum) {
         $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-        "$hash  $(Split-Path -Leaf $zipPath)" | Set-Content -LiteralPath "$zipPath.sha256" -Encoding ASCII
+        # macOS shasum -c treats the CR in a Windows line ending as part of the filename.
+        Set-Content -LiteralPath "$zipPath.sha256" -Encoding ASCII -NoNewline -Value "$hash  $(Split-Path -Leaf $zipPath)`n"
     }
     Write-Host "Wrote $zipPath"
 }

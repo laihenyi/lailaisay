@@ -75,10 +75,11 @@ def checksum(path, create=False):
     require(path.is_file() and not path.is_symlink(), f"Missing or linked asset: {path}")
     digest = sha(path)
     sidecar = path.with_name(path.name + ".sha256")
-    line = f"{digest}  {path.name}\n"
+    # Text-mode reads normalize CRLF and hide a filename error in macOS shasum -c.
+    line = f"{digest}  {path.name}\n".encode("ascii")
     if create:
-        sidecar.write_text(line, encoding="ascii")
-    require(not sidecar.is_symlink() and sidecar.read_text(encoding="ascii") == line,
+        sidecar.write_bytes(line)
+    require(not sidecar.is_symlink() and sidecar.read_bytes() == line,
             f"Checksum mismatch: {path.name}")
     return digest
 

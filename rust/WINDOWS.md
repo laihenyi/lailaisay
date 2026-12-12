@@ -168,14 +168,15 @@ certificate/service configured separately.
 
 ### Verify the Windows packages
 
-Each release file has an adjacent `.sha256` file. From `rust/`, check the portable
+Each release file has an adjacent ASCII `.sha256` file with one LF line ending
+for compatibility with macOS `shasum -a 256 -c`. From `rust/`, check the portable
 ZIP and the installer built in the same run before distributing either file.
 
 ```powershell
 $version = ./scripts/package-windows-installer.ps1 -VersionOnly
 foreach ($file in @('dist/windows/lailaisay-windows.zip', "dist/windows/installer/lailaisay-Setup-$version-x64.exe")) {
     $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ((Get-Content -LiteralPath "$file.sha256" -Raw).TrimEnd() -cne "$hash  $(Split-Path -Leaf $file)") {
+    if ((Get-Content -LiteralPath "$file.sha256" -Raw) -cne "$hash  $(Split-Path -Leaf $file)`n") {
         throw "Checksum mismatch for $file"
     }
 }
