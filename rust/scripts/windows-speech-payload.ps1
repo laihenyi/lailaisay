@@ -4,7 +4,7 @@ $whisperWorkers = @(
     'lailaisay-whisper-avx2.exe',
     'lailaisay-whisper-vulkan.exe'
 )
-$cohereWorkers = @('lailaisay-cohere-cpu.exe', 'lailaisay-cohere-vulkan.exe')
+$cohereWorkers = @('lailaisay-cohere-cpu.exe', 'lailaisay-cohere-avx2.exe', 'lailaisay-cohere-vulkan.exe')
 $bundledWhisperModel = 'ggml-small-q5_1.bin'
 $bundledWhisperLicense = 'WHISPER-LICENSE.txt'
 $speechPayload = $whisperWorkers + $cohereWorkers + @($bundledWhisperModel, $bundledWhisperLicense)

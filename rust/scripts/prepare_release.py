@@ -23,7 +23,8 @@ BUNDLED_WHISPER = "ggml-small-q5_1.bin"
 BUNDLED_WHISPER_SHA256 = "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb"
 WINDOWS_FILES = {
     "lailaisay-app.exe", "lailaisay-whisper-cpu.exe", "lailaisay-whisper-avx2.exe",
-    "lailaisay-cohere-cpu.exe", "lailaisay-cohere-vulkan.exe", BUNDLED_WHISPER, "WHISPER-LICENSE.txt",
+    "lailaisay-cohere-cpu.exe", "lailaisay-cohere-avx2.exe", "lailaisay-cohere-vulkan.exe",
+    BUNDLED_WHISPER, "WHISPER-LICENSE.txt",
     "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll", "THIRD-PARTY-NOTICES.txt",
     "lailaisay-whisper-vulkan.exe", "lailaisay-diagnostics.cmd", "LICENSE",
     "FONT-LICENSE.txt", "README.txt", "build-info.json",

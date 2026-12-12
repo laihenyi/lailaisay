@@ -24,7 +24,7 @@ cargo test --locked --workspace --features lailaisay-stt/process-whisper
 ```
 
 4. 取得推送授權後，把候選提交推到 `release/<版本>-<Mac 建置號>`。現有 [rust 工作流程](.github/workflows/rust.yml) 會建置及測試。須等同一提交的 `test`、`macos`、`windows` 全部成功。Windows 單獨重跑或 PR 合併測試的結果無法代替整套驗證。
-   Windows 要用相同的華語與英語錄音核對兩個 Cohere 模型的引擎紀錄，再用損壞的模型驗證 Whisper 備援。華語結果必須輸出繁體字並保留兩個時間。兩種套件均須含 5 個辨識程序、內建多語言 Small Q5_1、授權與 Visual C++ 執行庫。完整與 Nano Q8 權重只在使用時下載。
+   Windows 要用相同的華語與英語錄音核對兩個 Cohere 模型的引擎紀錄，再用損壞的模型驗證 Whisper 備援。華語結果必須輸出繁體字並保留兩個時間。兩種套件均須含 6 個辨識程序（兩種引擎各有 Vulkan、AVX2、相容 CPU）、內建多語言 Small Q5_1、授權與 Visual C++ 執行庫。完整與 Nano Q8 權重只在使用時下載。
 5. 在乾淨的候選提交上執行 `mac`。它會在 `dist/release-builds/<完整提交碼>/` 下分別建置兩個 universal2 App，執行 `sh scripts/check_fastlane_tests.sh` 及 `fastlane mac verify_package`。可與 CI 同時執行。
 6. 取得 Apple 公證授權後，設定 `NOTARYTOOL_PROFILE` 或[公證腳本](rust/scripts/notarize-macos.sh)列出的三個 API 金鑰環境變數，再執行 `notarize`。只會送出 Developer ID 版。已送出時先查狀態，避免重送。
 7. 取得完整 CI 的 run ID，執行 `assemble` 及 `verify`。檢查通過才會建立整套目錄。已完成的同版產物不會被覆蓋，重驗時直接用 `verify`。

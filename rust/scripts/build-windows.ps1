@@ -21,12 +21,45 @@ function Get-BundledWhisperModel {
     }
 }
 
+function Get-NativeOutput {
+    param($Records, [string]$Crate)
+    $native = @($Records | Where-Object {
+        $_.reason -eq 'build-script-executed' -and $_.package_id -like "*#$Crate@*"
+    })
+    if ($native.Count -ne 1) { throw "Expected one $Crate build, got $($native.Count)" }
+    return $native[0].out_dir
+}
+
+function Assert-WhisperRelease {
+    param($Messages, [string]$Backend)
+    $records = $Messages | ForEach-Object { ConvertFrom-Json -InputObject $_ }
+    $out = Get-NativeOutput $records 'whisper-rs-sys'
+    $cache = Join-Path $out 'build/CMakeCache.txt'
+    $flags = Get-Content -LiteralPath $cache
+    foreach ($lang in 'C', 'CXX') {
+        $line = @($flags -cmatch "^CMAKE_${lang}_FLAGS_RELEASE:[^=]+=")
+        if ($line.Count -ne 1) { throw "Missing Whisper $Backend $lang Release flags in $cache" }
+        $argsUsed = ($line[0] -split '=', 2)[1] -split '\s+'
+        foreach ($flag in '/O2', '/Ob2', '/DNDEBUG') {
+            if ($argsUsed -cnotcontains $flag) { throw "Missing $flag for Whisper $Backend $lang in $cache" }
+        }
+    }
+    Write-Host "Verified Whisper $Backend Release optimization: $cache"
+}
+
 # The two native libraries each statically link their own ggml. Never unify
 # Whisper and Cohere features in the same Cargo invocation.
 function Build-CohereWorker {
-    param([string]$TargetDir, [switch]$Vulkan)
-    $backend = if ($Vulkan) { 'vulkan' } else { 'cpu' }
+    param([string]$TargetDir, [switch]$Vulkan, [switch]$Avx2)
+    if ($Avx2 -and $Vulkan) { throw 'AVX2 and Vulkan require separate Cohere workers' }
+    $backend = if ($Vulkan) { 'vulkan' } elseif ($Avx2) { 'avx2' } else { 'cpu' }
     $feature = if ($Vulkan) { 'cohere-vulkan' } else { 'cohere-worker' }
+    # Start each build from the same portable options, even after an AVX2 build.
+    $options = foreach ($flag in $portableFlags) {
+        $value = if ($Avx2 -and $flag -in @('AVX', 'AVX2', 'FMA', 'F16C')) { 'ON' } else { 'OFF' }
+        "GGML_${flag}:BOOL=$value"
+    }
+    $env:TRANSCRIBE_CMAKE_ARGS = '-DTRANSCRIBE_X86_CONSERVATIVE=ON -D' + ($options -join ' -D')
     $workerArgs = @('--locked', '-p', 'lailaisay-stt', '--no-default-features', '--features', $feature)
     $deps = cargo tree @workerArgs --edges 'normal,build' --prefix none --color never
     if ($LASTEXITCODE -ne 0 -or $deps -match '^whisper-rs(-sys)? ') {
@@ -55,21 +88,18 @@ function Build-CohereWorker {
     # Take paths from this Cargo invocation. A wildcard in target/release/build
     # misses split build directories and can pick up caches from older builds.
     $records = $messages | ForEach-Object { ConvertFrom-Json -InputObject $_ }
-    $native = @($records | Where-Object {
-        $_.reason -eq 'build-script-executed' -and $_.package_id -match '#transcribe-cpp-sys@'
-    })
+    $out = Get-NativeOutput $records 'transcribe-cpp-sys'
     $workers = @($records | Where-Object {
         $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'lailaisay-cohere-worker' -and $_.executable
     })
-    if ($native.Count -ne 1 -or $workers.Count -ne 1) {
-        throw "Ambiguous Cohere $backend output: $($native.Count) native builds, $($workers.Count) executables"
+    if ($workers.Count -ne 1) {
+        throw "Ambiguous Cohere $backend output: $($workers.Count) executables"
     }
-    $out = $native[0].out_dir
     $cache = Join-Path $out 'build/CMakeCache.txt'
     if (-not (Test-Path -LiteralPath $cache -PathType Leaf)) { throw "Missing transcribe.cpp $backend cache: $cache" }
     $flags = Get-Content -LiteralPath $cache
-    foreach ($flag in $portableFlags) {
-        if ($flags -notcontains "GGML_${flag}:BOOL=OFF") { throw "Unsafe Cohere $backend CPU flag: $flag in $cache" }
+    foreach ($option in $options) {
+        if ($flags -notcontains $option) { throw "Unsafe Cohere $backend CPU flag: expected $option in $cache" }
     }
     # Use the installed manifest that transcribe-cpp-sys used to link the worker.
     $linkFile = Join-Path $out 'lib/transcribe-link.json'
@@ -91,18 +121,21 @@ $previousTranscribeArgs = $env:TRANSCRIBE_CMAKE_ARGS
 $previousTranscribeDir = $env:TRANSCRIBE_DIR
 try {
     $env:CMAKE_PROJECT_INCLUDE = Join-Path $root 'cmake/windows-portable.cmake'
-    cargo build --locked --release -p lailaisay-app -p lailaisay-stt --features lailaisay-app/mic,lailaisay-app/whisper,lailaisay-app/windows-cohere --bin lailaisay-app --bin lailaisay-whisper-worker
+    $messages = cargo build --locked --release --message-format=json-render-diagnostics -p lailaisay-app -p lailaisay-stt --features lailaisay-app/mic,lailaisay-app/whisper,lailaisay-app/windows-cohere --bin lailaisay-app --bin lailaisay-whisper-worker
     if ($LASTEXITCODE -ne 0) { throw 'CPU app/worker build failed' }
+    Assert-WhisperRelease $messages 'cpu'
     Copy-Item target/release/lailaisay-whisper-worker.exe target/release/lailaisay-whisper-cpu.exe -Force
 
     $env:CMAKE_PROJECT_INCLUDE = Join-Path $root 'cmake/windows-avx2.cmake'
-    cargo build --locked --release --target-dir target/windows-avx2 -p lailaisay-stt --features whisper --bin lailaisay-whisper-worker
+    $messages = cargo build --locked --release --message-format=json-render-diagnostics --target-dir target/windows-avx2 -p lailaisay-stt --features whisper --bin lailaisay-whisper-worker
     if ($LASTEXITCODE -ne 0) { throw 'AVX2 worker build failed' }
+    Assert-WhisperRelease $messages 'avx2'
     Copy-Item target/windows-avx2/release/lailaisay-whisper-worker.exe target/release/lailaisay-whisper-avx2.exe -Force
 
     $env:CMAKE_PROJECT_INCLUDE = Join-Path $root 'cmake/windows-portable.cmake'
-    cargo build --locked --release --target-dir target/windows-vulkan -p lailaisay-stt --features vulkan --bin lailaisay-whisper-worker
+    $messages = cargo build --locked --release --message-format=json-render-diagnostics --target-dir target/windows-vulkan -p lailaisay-stt --features vulkan --bin lailaisay-whisper-worker
     if ($LASTEXITCODE -ne 0) { throw 'Vulkan worker build failed' }
+    Assert-WhisperRelease $messages 'vulkan'
     Copy-Item target/windows-vulkan/release/lailaisay-whisper-worker.exe target/release/lailaisay-whisper-vulkan.exe -Force
 
     # Keep the transcribe.cpp source build portable even with an old CMake cache.
@@ -113,11 +146,10 @@ try {
     $env:TRANSCRIBE_DIR = $null
     $portableFlags = @('NATIVE', 'SSE42', 'AVX', 'AVX_VNNI', 'AVX2', 'BMI2', 'FMA', 'F16C',
         'AVX512', 'AVX512_VBMI', 'AVX512_VNNI', 'AVX512_BF16', 'AMX_TILE', 'AMX_INT8', 'AMX_BF16', 'OPENMP')
-    $off = $portableFlags | ForEach-Object { "-DGGML_${_}:BOOL=OFF" }
-    $env:TRANSCRIBE_CMAKE_ARGS = '-DTRANSCRIBE_X86_CONSERVATIVE=ON ' + ($off -join ' ')
     # Short, independent roots keep nested Vulkan shader builds under MAX_PATH.
     $targets = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { Join-Path $root 'target' }
     Build-CohereWorker -TargetDir (Join-Path $targets 'tc')
+    Build-CohereWorker -TargetDir (Join-Path $targets 'ta') -Avx2
     Build-CohereWorker -TargetDir (Join-Path $targets 'tv') -Vulkan
     Get-BundledWhisperModel
 } finally {

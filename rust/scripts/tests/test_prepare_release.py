@@ -121,8 +121,8 @@ class ReleaseTests(unittest.TestCase):
             self.assemble()
         self.assertFalse(self.folder.exists())
 
-    def test_windows_requires_both_cohere_workers_and_offline_fallback(self):
-        for name in ("lailaisay-cohere-cpu.exe", "lailaisay-cohere-vulkan.exe",
+    def test_windows_requires_all_cohere_workers_and_offline_fallback(self):
+        for name in ("lailaisay-cohere-cpu.exe", "lailaisay-cohere-vulkan.exe", "lailaisay-cohere-avx2.exe",
                      "ggml-small-q5_1.bin", "WHISPER-LICENSE.txt", "msvcp140.dll",
                      "vcruntime140.dll", "vcruntime140_1.dll", "THIRD-PARTY-NOTICES.txt"):
             self.portable(omit=name)

@@ -42,7 +42,7 @@ Run:
   .\$BinName
 
 Choose Cohere Transcribe 2.0 Q8 for accuracy or Nano Q8 for speed in Settings.
-Cohere uses a Vulkan or CPU worker. Whisper supports Vulkan, AVX2 and baseline CPU.
+Both engines try Vulkan first, then AVX2 on supported CPUs, then the compatible CPU worker.
 The bundled multilingual Whisper Small Q5_1 model provides an offline fallback.
 Includes pure-Rust VAD silence protection, Taiwan-Mandarin phonetic matching, confidence-gated
 beam rescoring, and Quick-Fix correction learning (tray: 修正上一句並學習…).

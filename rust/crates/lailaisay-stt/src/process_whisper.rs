@@ -18,6 +18,7 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Worker {
     CohereVulkan,
+    CohereAvx2,
     CohereCpu,
     WhisperVulkan,
     WhisperAvx2,
@@ -25,9 +26,18 @@ enum Worker {
 }
 
 impl Worker {
+    fn cohere_order(avx2: bool) -> &'static [Self] {
+        if avx2 {
+            &[Self::CohereVulkan, Self::CohereAvx2, Self::CohereCpu]
+        } else {
+            &[Self::CohereVulkan, Self::CohereCpu]
+        }
+    }
+
     fn filename(self) -> &'static str {
         match self {
             Self::CohereVulkan => "lailaisay-cohere-vulkan.exe",
+            Self::CohereAvx2 => "lailaisay-cohere-avx2.exe",
             Self::CohereCpu => "lailaisay-cohere-cpu.exe",
             Self::WhisperVulkan => "lailaisay-whisper-vulkan.exe",
             Self::WhisperAvx2 => "lailaisay-whisper-avx2.exe",
@@ -37,7 +47,8 @@ impl Worker {
     fn label(self) -> &'static str {
         match self {
             Self::CohereVulkan => "Cohere GPU Vulkan",
-            Self::CohereCpu => "Cohere CPU",
+            Self::CohereAvx2 => "Cohere CPU AVX2",
+            Self::CohereCpu => "Cohere CPU 相容模式",
             Self::WhisperVulkan => "Whisper GPU Vulkan",
             Self::WhisperAvx2 => "Whisper CPU AVX2",
             Self::WhisperCpu => "Whisper CPU 相容模式",
@@ -143,10 +154,11 @@ impl ProcessTranscriber {
         if !crate::is_cohere_transcribe_gguf_model(model) {
             return Err(error("expected a Cohere Transcribe model"));
         }
-        let mut candidates = vec![
-            Candidate::new(dir, Worker::CohereVulkan, model),
-            Candidate::new(dir, Worker::CohereCpu, model),
-        ];
+        let workers = Worker::cohere_order(cpu_supports_avx2());
+        let mut candidates: Vec<_> = workers
+            .iter()
+            .map(|&worker| Candidate::new(dir, worker, model))
+            .collect();
         for path in backups {
             if path.is_file()
                 && !crate::is_transcribe_cpp_model(path)
@@ -155,7 +167,7 @@ impl ProcessTranscriber {
                 add_whisper(&mut candidates, dir, path);
             }
         }
-        if !model.is_file() && candidates.len() == 2 {
+        if !model.is_file() && candidates.len() == workers.len() {
             return Err(error(
                 "找不到 Cohere 模型或可用的 Whisper 備援，請重新下載模型。",
             ));
@@ -165,7 +177,7 @@ impl ProcessTranscriber {
 
     fn new(candidates: Vec<Candidate>) -> Self {
         let engine = match candidates[0].worker {
-            Worker::CohereVulkan | Worker::CohereCpu => "Cohere",
+            Worker::CohereVulkan | Worker::CohereAvx2 | Worker::CohereCpu => "Cohere",
             _ => "Whisper",
         };
         let initial = format!("{engine} · 首次辨識偵測 GPU，無法使用時改用 CPU");
@@ -384,6 +396,44 @@ done"#;
             "一二三"
         );
     }
+    #[test]
+    fn cohere_avx2_is_gated_and_retries_the_same_audio_on_the_portable_cpu() {
+        use Worker::{CohereAvx2, CohereCpu, CohereVulkan};
+        assert_eq!(Worker::cohere_order(false), &[CohereVulkan, CohereCpu]);
+        let workers = Worker::cohere_order(true);
+        assert_eq!(workers, &[CohereVulkan, CohereAvx2, CohereCpu]);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let model = dir.join("cohere-transcribe-2.0-nano-Q8_0.gguf");
+        std::fs::write(&model, b"fixture").unwrap();
+        script(
+            dir,
+            CohereAvx2.filename(),
+            r#"echo '{"Ready":{"device":"AVX2"}}'
+read -r line
+printf %s "$line" > "$1.avx2"
+exit 7"#,
+        );
+        let portable = CPU.replace("  echo", "  printf %s \"$line\" > \"$1.cpu\"\n  echo");
+        script(dir, CohereCpu.filename(), &portable);
+        let stt = ProcessTranscriber::new(
+            workers
+                .iter()
+                .map(|&worker| Candidate::new(dir, worker, &model))
+                .collect(),
+        );
+        let t = stt
+            .transcribe_pcm16k(&[0.25, 0.5], Some("zh"), None)
+            .unwrap();
+        assert_eq!(t.text, "一二三");
+        assert!(!stt.using_fallback_model());
+        assert!(stt.device_note().unwrap().contains("Cohere CPU 相容模式"));
+        assert_eq!(
+            std::fs::read(model.with_extension("gguf.avx2")).unwrap(),
+            std::fs::read(model.with_extension("gguf.cpu")).unwrap()
+        );
+    }
+
     #[test]
     fn cohere_gpu_exit_reuses_audio_on_cpu_before_whisper_and_keeps_silence_empty() {
         let tmp = tempfile::tempdir().unwrap();

@@ -37,14 +37,27 @@ class WindowsSpeechTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Expected real"):
             smoke.check_result(result, nano, None)
 
+    def test_avx2_failure_cannot_mask_a_broken_build_and_the_baseline_is_exercised(self):
+        engine = "cohere-transcribe-nano"
+        trace = f"[lailaisay-stt] {engine} inference 1.0s"
+        result = CompletedProcess([], 0, "your country", "trying Cohere CPU AVX2\n" + trace)
+        smoke.check_result(result, engine, None)
+        with self.assertRaisesRegex(RuntimeError, "compatible Cohere"):
+            smoke.check_result(result, engine, None, baseline=True)
+        result.stderr = result.stderr.replace(trace, "trying Cohere CPU 相容模式\n" + trace)
+        smoke.check_result(result, engine, None, baseline=True)
+        with self.assertRaisesRegex(RuntimeError, "Cohere AVX2 failed"):
+            smoke.check_result(result, engine, None)
+
     def test_fallback_requires_gpu_then_cpu_then_the_expected_whisper(self):
-        attempts = ["trying Cohere GPU Vulkan", "trying Cohere CPU", "trying Whisper CPU"]
+        attempts = ["trying Cohere GPU Vulkan", "trying Cohere CPU 相容模式", "trying Whisper CPU"]
         selected = f"Cohere 無法使用，已回退至 Whisper CPU 相容模式（{smoke.BUNDLED}）"
         result = CompletedProcess([], 0, "your country", "\n".join(attempts + [selected]))
         smoke.check_result(result, None, smoke.BUNDLED)
         with self.assertRaisesRegex(RuntimeError, "Wrong fallback"):
             smoke.check_result(result, None, "ggml-small.bin")
-        for wrong in [attempts[1:], attempts[::2], attempts[::-1]]:
+        for wrong in [attempts[1:], attempts[::2], attempts[::-1],
+                      [attempts[0], "trying Cohere CPU AVX2", attempts[-1]]]:
             result.stderr = "\n".join(wrong + [selected])
             with self.assertRaisesRegex(RuntimeError, "Expected Cohere GPU"):
                 smoke.check_result(result, None, smoke.BUNDLED)

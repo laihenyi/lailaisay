@@ -45,7 +45,7 @@ Override with `TOK_CONFIG` / `TOK_MODELS_DIR` as on other OS.
 
 ## Run on a Windows machine (tray + hold-to-talk)
 
-1. **Build the host and five isolated workers** (microphone, Cohere and Whisper):
+1. **Build the host and six isolated workers** (microphone, Cohere and Whisper):
 
    ```powershell
    cd rust
@@ -124,7 +124,7 @@ Override with `TOK_CONFIG` / `TOK_MODELS_DIR` as on other OS.
 - `cargo test -p lailaisay-app --lib` (hide-to-tray rules, tray labels)
 - `cargo build -p lailaisay-cli` (default features — **no** `whisper` / `mic`)
 - `cargo test --locked -p lailaisay-app --lib --features windows-cohere` (Windows model availability and selection)
-- `scripts/build-windows.ps1` (host, two Cohere workers and three Whisper workers)
+- `scripts/build-windows.ps1` (host, three Cohere workers and three Whisper workers)
 - Verify CPU instruction flags and run actual Whisper Small inference
 - `scripts/package-windows.ps1 -SkipBuild -Zip` (portable folder, ZIP and SHA-256 checksum)
 - `tok process --text "去台南。"`
@@ -219,8 +219,9 @@ Apple Silicon macOS paths: [MAC_SMOKE.md](MAC_SMOKE.md) and
 主程式 `lailaisay-app.exe` 依需要啟動下列辨識程序。同一時間只保留成功的程序。
 
 - `lailaisay-cohere-vulkan.exe` 使用 Vulkan 執行選定的完整或 Nano Q8 模型。
-- `lailaisay-cohere-cpu.exe` 在 GPU 無法使用時，以 CPU 重試相同的 Cohere 模型。
-  兩者都失敗時，程式先試本機已有的 Whisper，再試套件內的 `ggml-small-q5_1.bin`。
+- `lailaisay-cohere-avx2.exe` 在 GPU 無法使用時，確認 CPU 和系統支援 AVX2、FMA、F16C 才啟動。
+- `lailaisay-cohere-cpu.exe` 在加速功能不支援或失敗時，以相容模式重試相同的 Cohere 模型。
+  Cohere 都失敗時，程式先試本機已有的 Whisper，再試套件內的 `ggml-small-q5_1.bin`。
   備援不覆寫使用者偏好。靜音回傳空白會正常結束，不會重送。
 
 - `lailaisay-whisper-vulkan.exe`：首次辨識列舉 Vulkan 裝置，優先選獨立 GPU，
@@ -244,8 +245,8 @@ GPU 初始化上限 120 秒、每次辨識上限 120 秒；CPU 每次辨識上�
 建置機需要 Vulkan SDK（提供標頭、連結庫及 shader 編譯器），執行
 `scripts/build-windows.ps1` 後再以 `scripts/package-windows.ps1 -SkipBuild -Zip`
 打包。各 worker 使用獨立 Cargo target 目錄，避免 CMake 的 CPU 指令設定混用。
-主程式採用 `mic,whisper,windows-cohere`。兩個 Cohere 程序各自以
-`cohere-worker`、`cohere-vulkan` 建置，讓 transcribe.cpp 和 whisper.cpp
+主程式採用 `mic,whisper,windows-cohere`。Cohere 的兩種 CPU 程序用
+`cohere-worker` 建置，GPU 程序用 `cohere-vulkan`，讓 transcribe.cpp 和 whisper.cpp
 各自使用自己的 ggml。請勿在同一個 Windows 執行檔同時靜態連結這兩個函式庫。
 
 ## Product rename compatibility

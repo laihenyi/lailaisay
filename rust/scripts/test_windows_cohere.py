@@ -11,7 +11,7 @@ NANO = "cohere-transcribe-2.0-nano-Q8_0.gguf"
 BUNDLED = "ggml-small-q5_1.bin"
 
 
-def check_result(result, engine, fallback, language="en"):
+def check_result(result, engine, fallback, language="en", *, baseline=False):
     log = result.stderr
     if result.returncode:
         raise RuntimeError(f"Speech missing or app exited with {result.returncode}")
@@ -22,7 +22,7 @@ def check_result(result, engine, fallback, language="en"):
     elif "country" not in result.stdout.lower():
         raise RuntimeError("Expected English speech")
     if fallback:
-        attempts = ["trying Cohere GPU Vulkan", "trying Cohere CPU", "trying Whisper"]
+        attempts = ["trying Cohere GPU Vulkan", "trying Cohere CPU 相容模式", "trying Whisper"]
         positions = [log.find(item) for item in attempts]
         if min(positions) < 0 or positions != sorted(positions):
             raise RuntimeError("Expected Cohere GPU, Cohere CPU, then Whisper")
@@ -33,6 +33,11 @@ def check_result(result, engine, fallback, language="en"):
             raise RuntimeError("Expected the explicitly selected bundled Whisper model")
     elif f"[lailaisay-stt] {engine} inference " not in log or "trying Whisper" in log:
         raise RuntimeError(f"Expected real {engine} inference without Whisper")
+    elif baseline:
+        if "trying Cohere CPU 相容模式" not in log:
+            raise RuntimeError("Expected the compatible Cohere CPU worker")
+    elif "trying Cohere CPU AVX2" in log and "trying Cohere CPU 相容模式" in log:
+        raise RuntimeError("Cohere AVX2 failed on a supported runner")
 
 
 def exercise(app, assets, installed):
@@ -48,7 +53,7 @@ def exercise(app, assets, installed):
                    TOK_CUSTOM_WORDS=str(scratch / "words.json"),
                    TOK_CORRECTION_HISTORY=str(scratch / "history.json"))
 
-        def recognize(model, engine=None, fallback=None, language="en"):
+        def recognize(model, engine=None, fallback=None, language="en", *, executable=app):
             chinese = language == "zh-TW"
             audio = assets / ("lailaisay-zh.wav" if chinese else "lailaisay-jfk.wav")
             settings = json.dumps(dict(outputLanguage=language, preferTraditionalChinese=chinese,
@@ -56,16 +61,17 @@ def exercise(app, assets, installed):
             config.write_text(settings, encoding="utf-8")
             # Read valid selections from settings like the tray does. Force the damaged
             # file through the worker path to exercise native load failure and retry.
-            args = [app, "--once", "--backend", "auto", "--file", audio]
+            args = [executable, "--once", "--backend", "auto", "--file", audio]
             if fallback:
                 args += ["--model", model]
             result = subprocess.run(args, env=env, cwd=scratch, capture_output=True,
                                     encoding="utf-8", errors="replace", timeout=720)
             print(result.stderr, result.stdout, flush=True)
-            check_result(result, engine, fallback, language)
+            check_result(result, engine, fallback, language, baseline=executable != app)
             if config.read_text(encoding="utf-8") != settings:
                 raise RuntimeError("Smoke test changed the user's model selection")
-            print(f"PASS {'installed' if installed else 'portable'} {engine or fallback} {language}", flush=True)
+            label = "installed" if installed else ("portable" if executable == app else "portable-cpu")
+            print(f"PASS {label} {engine or fallback} {language}", flush=True)
 
         # Damage a separate fixture, never the verified download. No local Whisper exists yet.
         broken = scratch / NANO
@@ -76,6 +82,14 @@ def exercise(app, assets, installed):
             recognize(weights / NANO, engine="cohere-transcribe-nano", language=language)
             recognize(broken, fallback=BUNDLED, language=language)
         if not installed:
+            # Prove the portable worker can still run on its own, with the same
+            # recording, model and runner as the accelerated path. Keep the ZIP intact.
+            cpu = scratch / "cpu"
+            cpu.mkdir()
+            for binary in (app, app.parent / "lailaisay-cohere-cpu.exe", *app.parent.glob("*.dll")):
+                (cpu / binary.name).hardlink_to(binary)
+            recognize(weights / NANO, engine="cohere-transcribe-nano", language="zh-TW",
+                      executable=cpu / app.name)
             # A user-installed model takes precedence over the bundled fallback.
             local = cache / "ggml-small.bin"
             local.hardlink_to(assets / "lailaisay-small.bin")

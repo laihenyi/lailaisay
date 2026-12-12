@@ -100,14 +100,16 @@ impl TranscribeCppTranscriber {
                 return Err(error(format!("model does not match {expected}")));
             }
         }
-        let session = model.session().map_err(error)?;
+        let mut session = model.session().map_err(error)?;
         let backend = format!("{:?}", model.backend());
-        // Warm up GPU pipelines before declaring the worker ready.
-        let silence = vec![0.0f32; WHISPER_SAMPLE_RATE as usize];
-        let mut session = session;
-        let warmup = session.run(&silence, &RunOptions::default());
-        if cohere_only {
-            warmup.map_err(error)?;
+        // Keep GPU warmup. The isolated CPU worker can start directly on the
+        // first recording instead of decoding a second of synthetic silence.
+        if !cohere_only || options.backend != transcribe_cpp::Backend::Cpu {
+            let silence = vec![0.0f32; WHISPER_SAMPLE_RATE as usize];
+            let warmup = session.run(&silence, &RunOptions::default());
+            if cohere_only {
+                warmup.map_err(error)?;
+            }
         }
         eprintln!(
             "[lailaisay-stt] {} load {} backend={backend} in {:.2}s",
